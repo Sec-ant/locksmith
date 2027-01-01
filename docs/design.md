@@ -346,13 +346,14 @@ Baseline: `foo@1.0.0` depends on `leaf@1.0.0`; the app also depends on `bar@1.0.
 5. Reapply package extensions and peer bindings, then repeat until the graph is stable.
 6. Keep unrelated, unreachable records in the source. If the workspace closure needs no repair, return the original bytes.
 
-A reference such as `lib@file:lib` can be a complete snapshot key. When a
-contextual solve supplies a pin, repair checks its catalog entry in that same
-source and carries the selected key into the reachable walk. Selection can
-consult agreed parent metadata for a surviving snapshot. Only the walk
-installs recovered records, checking the package before its snapshots and
-peer bindings. Repeating an identical parent supplies no new evidence for a
-uniquely witnessed record.
+A reference such as `lib@file:lib` can be a complete snapshot key. Before
+choosing a new pin, repair checks the recorded file against a temporary view
+that can borrow missing package and snapshot records from any number of
+agreeing parents. Repeating a parent adds no evidence. If a contextual merge
+is needed, repair checks the selected pin against the catalog in its source
+graph. Both paths carry the selected key into the reachable walk. Only that
+walk installs records, checking the package before its snapshots and peer
+bindings.
 
 ### Comparison with pnpm
 

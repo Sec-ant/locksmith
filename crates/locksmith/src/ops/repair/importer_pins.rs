@@ -2,7 +2,7 @@
 use super::Evidence;
 use crate::{
     LockfileError, Value, WorkspaceConfig, model::catalog, model::error::missing, model::graph,
-    model::manifest, model::pin, model::schema, resolve,
+    model::manifest, model::pin, model::schema, model::workspace_links::RecordedImporter, resolve,
 };
 use serde_json::{Map, json};
 use std::{
@@ -22,6 +22,7 @@ pub(super) fn repair<'a>(
     let context = evidence.context;
     let metadata = &resolved_metadata.document;
     let mut result = Cow::Borrowed(doc);
+    let mut files = Cow::Borrowed(doc);
     let mut donor = None;
     let mut used_catalogs = BTreeSet::new();
     let links = crate::model::workspace_links::WorkspaceLinks::new(
@@ -87,7 +88,7 @@ pub(super) fn repair<'a>(
                 ));
             }
         }
-        let recorded = crate::model::workspace_links::RecordedImporter::new(doc, id);
+        let recorded = RecordedImporter::new(doc, id);
         for (name, (group, spec)) in desired {
             let catalog = schema::catalog_name(&spec);
             let range = match catalog {
@@ -103,10 +104,18 @@ pub(super) fn repair<'a>(
                 None => &spec,
             };
             let prior = graph::prior_importer_pin(old, group, name);
-            let prior_link = prior
-                .and_then(|dep| dep["version"].as_str())
-                .is_some_and(|pin| pin.starts_with("link:"));
-            let workspace_link = if prior_link {
+            let pin = prior.and_then(|dep| dep["version"].as_str());
+            let mut file_check = Ok(());
+            let file = if let Some(v) = pin
+                && !context.parents.is_empty()
+                && pin::file_pin(name, v).is_some()
+            {
+                file_check = evidence.supply_file(&mut files, name, v);
+                Some(RecordedImporter::new(&files, id))
+            } else {
+                None
+            };
+            let workspace_link = if pin.is_some_and(|v| v.starts_with("link:")) {
                 let source = links.link_evidence(id, group, name, &spec, &[doc], context.registry);
                 links
                     .resolve(name, &spec, id, group, source, [doc])?
@@ -120,7 +129,7 @@ pub(super) fn repair<'a>(
             let retained = prior.and_then(|dep| {
                 let v = dep["version"].as_str()?;
                 if let Some(accepted) = links.accepts_local_pin(
-                    &recorded,
+                    file.as_ref().unwrap_or(&recorded),
                     name,
                     &spec,
                     dep,
@@ -142,7 +151,7 @@ pub(super) fn repair<'a>(
                     resolved_metadata
                         .catalog(catalog, name)
                         .expect("configured catalog")
-                        .retained_version(doc, name, &spec, v, recorded, context.configuration)
+                        .retained_version(&files, name, &spec, v, recorded, context.configuration)
                         .map(|version| (v, version))
                 } else {
                     pin::retains_declared_release(
@@ -159,9 +168,10 @@ pub(super) fn repair<'a>(
             let header = retained.map(|(_, version)| version);
             let retained = retained.map(|(reference, _)| reference);
             let dangling = retained.filter(|pin| pin.contains('(')).is_some_and(|pin| {
-                let key = graph::repair_snapshot_key(name, pin, graph::section(doc, "snapshots"));
-                doc["packages"].get(pin::package_key(&key)).is_some()
-                    && doc["snapshots"].get(&key).is_none()
+                let key =
+                    graph::repair_snapshot_key(name, pin, graph::section(&files, "snapshots"));
+                files["packages"].get(pin::package_key(&key)).is_some()
+                    && files["snapshots"].get(&key).is_none()
                     && context.parents.iter().flatten().all(|(lock, _)| {
                         lock.project()
                             .and_then(|p| p["snapshots"].get(&key))
@@ -169,8 +179,13 @@ pub(super) fn repair<'a>(
                     })
             });
             let (source, version) = match retained {
-                Some(v) if !dangling => (doc, v),
+                Some(v) if !dangling => (files.as_ref(), v),
                 prior => {
+                    // A contextual solve can replace a stale file. If that
+                    // fallback is unavailable, report the actual conflict.
+                    if !evidence.can_resolve() {
+                        file_check?;
+                    }
                     let source = evidence.resolved(doc, &mut donor)?;
                     let candidate = source["importers"][id][group][name]["version"]
                         .as_str()

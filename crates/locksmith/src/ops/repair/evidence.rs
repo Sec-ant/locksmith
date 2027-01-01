@@ -106,12 +106,16 @@ impl<'a> Evidence<'a> {
             .expect("resolved project"))
     }
 
+    pub(super) fn can_resolve(&self) -> bool {
+        !self.context.parents.iter().skip(2).any(Option::is_some)
+    }
+
     pub(super) fn resolved_lock<'r>(
         &self,
         doc: &Value,
         cache: &'r mut Option<Lockfile>,
     ) -> Result<&'r Lockfile, LockfileError> {
-        if self.context.parents.iter().skip(2).any(Option::is_some) {
+        if !self.can_resolve() {
             return Err(missing(
                 &["parents"],
                 "resolving this dependency requires a two-parent merge",
@@ -197,9 +201,52 @@ impl<'a> Evidence<'a> {
         self.roots.get(name)?.get(reference)
     }
 
-    // This is only a view for contextual selection. Unreachable damage must
-    // neither change the output nor abort repair. The reachable walk checks
-    // agreement again before installing any missing records.
+    // A selection view never installs records in the result. Unreachable
+    // damage must neither change the output nor abort repair. The reachable
+    // walk checks agreement again, including any v13 peer bindings.
+    fn supply(
+        &self,
+        view: &mut Cow<'_, Value>,
+        section: &str,
+        key: &str,
+    ) -> Result<(), LockfileError> {
+        if view[section].get(key).is_none()
+            && let ParentRecord::Agreed(record) = self.parent_record(view, section, key)?
+        {
+            view.to_mut()[section][key] = record.value;
+        }
+        Ok(())
+    }
+
+    /// A recorded file needs both records to attest its path. Consult all
+    /// agreeing parents before asking a contextual merge to choose a new pin.
+    pub(super) fn supply_file(
+        &mut self,
+        view: &mut Cow<'_, Value>,
+        name: &str,
+        reference: &str,
+    ) -> Result<(), LockfileError> {
+        let current = self.lock.project().expect("parsed project");
+        let key = graph::snapshot_key(name, reference, graph::section(current, "snapshots"));
+        if current["snapshots"].get(&key).is_some() {
+            return self.supply(view, "packages", pin::package_key(&key));
+        }
+        // Only a bare file locator needs the importer's name. A qualified
+        // file already carries its package name, even if another parent has
+        // an unrelated record with the alias prepended.
+        let key = if reference.starts_with("file:") {
+            &key
+        } else {
+            reference
+        };
+        self.supply(view, "packages", pin::package_key(key))?;
+        self.supply(view, "snapshots", key)?;
+        if view["snapshots"].get(key).is_some() {
+            self.select_root(view, name, reference)?;
+        }
+        Ok(())
+    }
+
     fn with_parent_packages<'d>(&self, doc: &'d Value) -> Cow<'d, Value> {
         let mut view = Cow::Borrowed(doc);
         if self.context.parents.iter().any(Option::is_some) {
@@ -208,12 +255,9 @@ impl<'a> Evidence<'a> {
                 .flatten()
                 .map(|(k, _)| pin::package_key(k))
             {
-                if view["packages"].get(key).is_none()
-                    && let Ok(ParentRecord::Agreed(record)) =
-                        self.parent_record(doc, "packages", key)
-                {
-                    view.to_mut()["packages"][key] = record.value;
-                }
+                // The contextual scan includes orphans. Only a reachable
+                // record can make a disagreement fatal.
+                let _ = self.supply(&mut view, "packages", key);
             }
         }
         view

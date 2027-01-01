@@ -112,7 +112,7 @@ fn a_valid_directory_is_stable_under_new_candidates_and_target_reversal() {
 /// dependency. Repeating the same parent adds no information.
 fn assert_record_recovery(parent: &Lockfile, context: &RepairContext<'_>) {
     let project = parent.project().unwrap();
-    let parents = [(parent, context.configuration); 2];
+    let parents = [(parent, context.configuration); 3];
     for section in ["packages", "snapshots"] {
         for key in project[section]
             .as_object()
@@ -122,7 +122,7 @@ fn assert_record_recovery(parent: &Lockfile, context: &RepairContext<'_>) {
             let mut damaged = project.clone();
             damaged[section].as_object_mut().unwrap().remove(key);
             let text = damaged.to_string();
-            for n in 1..=2 {
+            for n in 1..=parents.len() {
                 let repaired = repair(&text, &context.with_parents(&parents[..n]))
                     .unwrap_or_else(|e| panic!("{section}/{key}, {n} parents, {project}: {e}"));
                 assert_eq!(
@@ -1819,14 +1819,14 @@ fn recovered_directory_checks_parent_agreement_only_for_reachable_records() {
     damaged["packages"] = json!({});
     damaged["snapshots"] = json!({"orphan@1.0.0":{}});
     let text = damaged.to_string();
-    let run = |other: &Lockfile| {
+    let run = |parents: &[(&Lockfile, &WorkspaceConfig)]| {
         repair(
             &text,
             &RepairContext {
                 manifests: &manifests,
                 configuration: &config,
                 patches: &BTreeMap::new(),
-                parents: &[(&parent, &config), (other, &config)],
+                parents,
                 registry: None,
                 no_orphans: false,
             },
@@ -1834,14 +1834,28 @@ fn recovered_directory_checks_parent_agreement_only_for_reachable_records() {
     };
     let mut expected = project.clone();
     expected["snapshots"]["orphan@1.0.0"] = json!({});
-    assert_eq!(run(&parent).unwrap().project(), Some(&expected));
+    let full = (&parent, &config);
+    assert_eq!(run(&[full, full]).unwrap().project(), Some(&expected));
+    // Unrelated parents do not vote on a record they do not contain.
+    // An unrelated named key in a different parent cannot change a
+    // qualified file reference into an alias of an alias.
+    let mut unrelated = damaged.clone();
+    unrelated["snapshots"][format!("alias@{key}")] = json!({});
+    let sparse = Lockfile::parse(&unrelated.to_string()).unwrap();
+    let absent = (&sparse, &config);
+    for parents in [[absent, absent, full], [full, absent, absent]] {
+        assert_eq!(run(&parents).unwrap().project(), Some(&expected));
+    }
     for section in ["packages", "snapshots"] {
         let mut disagreement = project.clone();
         disagreement[section][key]["optional"] = json!(true);
         let other = Lockfile::parse(&disagreement.to_string()).unwrap();
-        assert!(
-            matches!(run(&other), Err(locksmith::LockfileError::ResolutionRequired{path,..})
-            if path == [section,key])
-        );
+        let parents = [full, full, (&other, &config)];
+        for inputs in [&parents[1..], &parents[..]] {
+            assert!(
+                matches!(run(inputs), Err(locksmith::LockfileError::ResolutionRequired{path,..})
+                if path == [section,key])
+            );
+        }
     }
 }
