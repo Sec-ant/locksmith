@@ -54,4 +54,6 @@ A workspace with `pnpm-workspace.yaml` may omit its root `package.json`. When a 
 
 In a merge gate, validate the final candidate lockfile. `validate` checks every recorded snapshot, including records unused by the workspace, while `pnpm install --frozen-lockfile` also checks package availability and integrity.
 
+pnpm 12.30 and 12.31 can select a prerelease for `workspace:x` on a fresh install, then reject the same link on a frozen install. `merge` and `repair` follow fresh selection. `validate --workspace` checks the original range. Use `workspace:*` to allow a prerelease in both checks.
+
 Mixed `ignoredOptionalDependencies` rules can differ between fresh and frozen installs. For example, pnpm 11.21+ on the 11.x line keeps `is-number` on a fresh install with `["*", "!is-number"]`, then rejects that lockfile on a frozen install. locksmith's writing commands preserve the fresh resolution, while `validate --workspace` follows the frozen check for the workspace's pnpm version. This includes the extra pnpm 12.10+ settings when `lockfile.includeResolutionSettings` is enabled and `lockfile.integrityTarget` in pnpm 12.15+.

@@ -314,26 +314,39 @@ fn workspace_ambiguity_applies_only_to_the_selected_version() {
         };
         merge(&input, &input, &input, Some(&ctx))
     };
-    for (spec, versions, expected) in [
-        ("lib@^1", ["1.0.0", "1.2.0", "2.0.0"], "link:b"),
-        ("lib@^1", ["1.0.0", "2.0.0", "2.0.0"], "link:a"),
-        ("lib@*", ["1.0.0", "1.0.0", "2.0.0-beta.1"], "link:c"),
-        ("lib@*", ["daily", "nightly", "alpha"], "link:b"),
-        ("lib@nightly", ["nightly", "1.0.0", "nightly"], "link:b"),
-        ("lib@nightly", ["nightly", "daily", "weekly"], "link:c"),
-        ("lib@*", ["*", "1.0.0", "*"], "link:b"),
-        ("lib@x", ["x", "1.0.0", "2.0.0-beta.1"], "link:c"),
-        ("lib@v1.0.0", ["v1.0.0", "1.0.0", "2.0.0"], "link:b"),
-        ("lib@^1", ["1.0.0+b", "1.0.0+a", "2.0.0"], "link:b"),
-        ("lib@1", ["1", "1.2.0", "2.0.0"], "link:a"),
-        ("./b", ["1.0.0", "1.0.0", "2.0.0"], "link:b"),
+    for (spec, mut versions, winner) in [
+        ("lib@^1", ["1.0.0", "1.2.0", "2.0.0"], "1.2.0"),
+        ("lib@^1", ["1.0.0", "2.0.0", "2.0.0"], "1.0.0"),
+        ("lib@*", ["1.0.0", "1.0.0", "2.0.0-beta.1"], "2.0.0-beta.1"),
+        ("lib@*", ["daily", "nightly", "alpha"], "nightly"),
+        // UTF-16 orders the surrogate pair before the private-use character.
+        ("lib@*", ["\u{10000}", "\u{e000}", "z"], "\u{e000}"),
+        ("lib@nightly", ["nightly", "1.0.0", "nightly"], "1.0.0"),
+        ("lib@nightly", ["nightly", "daily", "weekly"], "weekly"),
+        ("lib@*", ["*", "1.0.0", "*"], "1.0.0"),
+        ("lib@x", ["x", "1.0.0", "2.0.0-beta.1"], "2.0.0-beta.1"),
+        ("lib@v1.0.0", ["v1.0.0", "1.0.0", "2.0.0"], "1.0.0"),
+        ("lib@1.0.0+b", ["1.0.0+b", "1.0.0", "1.0.0+a"], "1.0.0"),
+        ("lib@^1", ["1.0.0+b", "1.0.0+a", "2.0.0"], "1.0.0+a"),
+        ("lib@1", ["1", "1.2.0", "2.0.0"], "1"),
     ] {
-        let lock = select(spec, versions).unwrap();
-        assert_eq!(
-            lock.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
-            expected
-        );
+        // Assign the winning version to each directory in turn.
+        for _ in 0..versions.len() {
+            let index = versions.iter().position(|v| *v == winner).unwrap();
+            let lock = select(spec, versions).unwrap();
+            assert_eq!(
+                lock.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
+                ["link:a", "link:b", "link:c"][index],
+                "{spec} with {versions:?}"
+            );
+            versions.rotate_left(1);
+        }
     }
+    let by_path = select("./b", ["1.0.0", "1.0.0", "2.0.0"]).unwrap();
+    assert_eq!(
+        by_path.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
+        "link:b"
+    );
     let err = select("lib@^1", ["1.0.0", "1.0.0", "2.0.0"]).unwrap_err();
     assert!(
         matches!(err,LockfileError::ResolutionRequired{message,..} if message.contains("lib@1.0.0") && message.contains("a, b"))

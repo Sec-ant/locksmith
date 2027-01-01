@@ -9,6 +9,95 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
+fn workspace_wildcards_keep_fresh_choices_but_validate_the_authored_range() {
+    let empty = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {'.': {}, lib: {}}").unwrap();
+    let patches = BTreeMap::new();
+    for runner in ["12.30.1", "12.31.0"] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"linkWorkspacePackages":true}),
+            &runner.parse().unwrap(),
+        )
+        .unwrap();
+        for (spec, version, frozen) in [
+            ("workspace:lib@x", "1.2.0-beta.1", false),
+            ("workspace:lib@X", "1.2.0-beta.1", false),
+            ("workspace:lib@x.x", "1.2.0-beta.1", false),
+            ("workspace:lib@>=0", "1.2.0-beta.1", false),
+            ("workspace:lib@x", "daily", false),
+            ("workspace:lib@x", "x", true),
+            ("workspace:lib@x", "1.2.0", true),
+            ("workspace:lib@*", "1.2.0-beta.1", true),
+            ("workspace:lib@nightly", "1.2.0-beta.1", true),
+            ("x", "1.2.0-beta.1", false),
+            ("x", "daily", false),
+            ("x", "x", true),
+            ("*", "1.2.0-beta.1", true),
+        ] {
+            let name = if spec.starts_with("workspace:") {
+                "choice"
+            } else {
+                "lib"
+            };
+            let manifests = BTreeMap::from([
+                (".".into(), json!({"dependencies":{name:spec}})),
+                ("lib".into(), json!({"name":"lib","version":version})),
+            ]);
+            let context = MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            };
+            let merged = merge(&empty, &empty, &empty, Some(&context)).unwrap();
+            let repaired = repair(
+                &empty.to_yaml(Default::default()).unwrap(),
+                &RepairContext {
+                    manifests: &manifests,
+                    configuration: &config,
+                    patches: &patches,
+                    parents: &[],
+                    registry: None,
+                    no_orphans: false,
+                },
+            )
+            .unwrap();
+            let converged = converge(
+                &merged,
+                &repaired,
+                &[],
+                ConvergeOptions {
+                    configuration: Some(&config),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for lock in [&merged, &repaired, &converged] {
+                assert_eq!(
+                    lock.project().unwrap()["importers"]["."]["dependencies"][name],
+                    json!({"specifier":spec,"version":"link:lib"}),
+                    "{runner} {spec} {version}"
+                );
+                let checked = lock.validate_workspace(
+                    &manifests,
+                    &Default::default(),
+                    &config,
+                    &patches,
+                    Default::default(),
+                    |_| Ok(None),
+                );
+                assert_eq!(
+                    checked.is_ok(),
+                    frozen,
+                    "{runner} {spec} {version}: {checked:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn catalog_registry_identity_agrees_across_all_operations() {
     let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"catalog:"}}))]);
     let patches = BTreeMap::new();

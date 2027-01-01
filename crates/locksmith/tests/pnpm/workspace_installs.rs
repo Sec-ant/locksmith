@@ -350,7 +350,7 @@ fn workspace_range_grammar_matches_native_runner() {
         12 => runner >= &(12, 19, 0).into(),
         _ => false,
     };
-    for (leaf_version, specifier, expected, frozen_expected) in [
+    let mut cases = vec![
         ("1.2.0", "workspace:> =1.0.0", legacy, legacy),
         ("1.2.0", "> =1.0.0", legacy, legacy),
         ("1.2.0", "npm:> =1.0.0", shorthand, shorthand),
@@ -365,7 +365,20 @@ fn workspace_range_grammar_matches_native_runner() {
             false,
         ),
         ("1", "workspace:next", nonsemver_fresh, nonsemver_frozen),
-    ] {
+    ];
+    if runner.major() == 12 && runner >= &(12, 30, 0).into() {
+        cases.extend([
+            ("1.2.0-beta.1", "workspace:x", true, false),
+            ("1.2.0-beta.1", "workspace:*", true, true),
+            ("daily", "workspace:x", true, false),
+            ("x", "workspace:x", true, true),
+            ("1.2.0-beta.1", "x", true, false),
+            ("1.2.0-beta.1", "*", true, true),
+            ("daily", "x", true, false),
+            ("x", "x", true, true),
+        ]);
+    }
+    for (leaf_version, specifier, expected, frozen_expected) in cases {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let leaf = json!({"name":"leaf","version":leaf_version});

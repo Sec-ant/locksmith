@@ -9,7 +9,10 @@ use crate::{
     model::pin,
     model::pin::workspace_request,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 
 pub(crate) fn same_link_pin(left: &str, right: &str) -> bool {
     left == right || matches!((left, right), ("link:", "link:.") | ("link:.", "link:"))
@@ -134,22 +137,13 @@ pub(crate) struct WorkspaceLinks<'a> {
     by_name: HashMap<&'a str, Vec<&'a str>>,
 }
 
-fn any_version(config: &WorkspaceConfig, selector: &str) -> bool {
-    matches!(selector, "" | "*")
-        || (config.runner_semantics().npm_compatible_ranges()
-            && super::manifest::NpmRange::parse(selector).is_some_and(|range| range.is_any()))
-}
-
-// pnpm resolves tags and workspace shorthands as wildcards, even when a
-// member's non-semver version literally spells the selector.
-fn workspace_wildcard(config: &WorkspaceConfig, range: &str) -> bool {
-    matches!(range, "^" | "~")
-        || any_version(config, range)
-        || (!config.valid_range(range) && pin::is_dist_tag(range))
+fn normalized_wildcard(config: &WorkspaceConfig, selector: &str) -> bool {
+    config.runner_semantics().npm_compatible_ranges()
+        && super::manifest::NpmRange::parse(selector).is_some_and(|range| range.is_any())
 }
 
 fn local_version_matches(config: &WorkspaceConfig, selector: &str, version: Option<&str>) -> bool {
-    if any_version(config, selector) {
+    if matches!(selector, "" | "*") || normalized_wildcard(config, selector) {
         return true;
     }
     if config.valid_range(selector) {
@@ -160,30 +154,77 @@ fn local_version_matches(config: &WorkspaceConfig, selector: &str, version: Opti
     }
 }
 
-/// pnpm #4567 introduced explicit workspace links to non-semver
-/// versions (an exact textual match or wildcard workspace request).
-/// Frozen validation caught up separately in pnpm 11.28.12 / 12.19.0.
-fn nonsemver_workspace_match(
-    config: &WorkspaceConfig,
-    range: &str,
-    version: Option<&str>,
-    frozen: bool,
-) -> Option<bool> {
-    let version = version?;
-    if config.valid_version(version) {
-        return None;
+/// Tags and workspace shorthands admit any version and carry no spelling
+/// that could give a member with a literal version such as `nightly` priority.
+#[derive(Clone, Copy)]
+enum WorkspaceSelector<'a> {
+    Any,
+    NormalizedWildcard(&'a str),
+    Constraint(&'a str),
+}
+
+impl<'a> WorkspaceSelector<'a> {
+    fn classify(config: &WorkspaceConfig, range: &'a str) -> Self {
+        if matches!(range, "" | "*" | "^" | "~") {
+            Self::Any
+        } else if normalized_wildcard(config, range) {
+            Self::NormalizedWildcard(range)
+        } else if pin::is_dist_tag(range) && !config.valid_range(range) {
+            Self::Any
+        } else {
+            Self::Constraint(range)
+        }
     }
-    let supported = config.runner_semantics().nonsemver_workspace_links(frozen);
-    let matches = range == version || workspace_wildcard(config, range);
-    // The 11.x fresh resolver also links an invalid-version workspace
-    // member for a nonmatching valid range. Frozen 11.28.12 checks it and
-    // rejects that pin, as does fresh native 12.x.
-    let legacy_fresh = !frozen
-        && config
-            .runner_semantics()
-            .nonmatching_nonsemver_workspace_range_in_fresh_resolution()
-        && config.valid_range(range);
-    Some(supported && (matches || legacy_fresh))
+
+    // pnpm 12.30+ normalizes `x` and `>=0` to `*` for fresh resolution,
+    // but tests the authored range when checking a frozen workspace link.
+    fn constraint(self, frozen: bool) -> Option<&'a str> {
+        match self {
+            Self::Any => None,
+            Self::NormalizedWildcard(range) => frozen.then_some(range),
+            Self::Constraint(range) => Some(range),
+        }
+    }
+
+    fn matches(self, config: &WorkspaceConfig, version: Option<&str>, frozen: bool) -> bool {
+        if let Some(v) = version.filter(|v| !config.valid_version(v)) {
+            // pnpm #4567 added non-semver links. Frozen validation caught up
+            // separately in pnpm 11.28.12 / 12.19.0.
+            let runner = config.runner_semantics();
+            if !runner.nonsemver_workspace_links(frozen) {
+                return false;
+            }
+            let Some(range) = self.constraint(frozen) else {
+                return true;
+            };
+            // The fresh 11.x resolver also links nonmatching valid ranges.
+            return range == v
+                || (!frozen
+                    && runner.nonmatching_nonsemver_workspace_range_in_fresh_resolution()
+                    && config.valid_range(range));
+        }
+        let version = if frozen {
+            version.or(Some("0.0.0"))
+        } else {
+            version
+        };
+        self.constraint(frozen)
+            .is_none_or(|range| config.version_matches(range, version))
+    }
+
+    /// Exact versions are normalized. A partial range such as `1` still
+    /// prefers a workspace version spelled exactly `1`.
+    fn preferred_spelling(self) -> Option<Cow<'a, str>> {
+        let range = self.constraint(false)?;
+        let Ok(version) = range.parse::<node_semver::Version>() else {
+            return Some(Cow::Borrowed(range));
+        };
+        let mut normalized = version.to_string();
+        if let Some(build) = normalized.find('+') {
+            normalized.truncate(build);
+        }
+        Some(Cow::Owned(normalized))
+    }
 }
 
 /// A named workspace request can refer to the member's configured publication directory.
@@ -194,14 +235,11 @@ pub(crate) fn matches_workspace_member<'a>(
     target: &str,
     mut members: impl Iterator<Item = (&'a str, &'a Value)>,
 ) -> bool {
+    let selector = WorkspaceSelector::classify(config, range);
     members.any(|(id, member)| {
         member["name"] == name
             && link_directory(id, member) == target
-            && nonsemver_workspace_match(config, range, member["version"].as_str(), true)
-                .unwrap_or_else(|| {
-                    matches!(range, "^" | "~")
-                        || local_version_matches(config, range, member["version"].as_str())
-                })
+            && selector.matches(config, member["version"].as_str(), true)
     })
 }
 
@@ -380,8 +418,14 @@ impl<'a> FrozenWorkspace<'a> {
             };
             member
         };
+        let config = self.links.config;
+        let version = member["version"].as_str();
         Ok((!modern || member["name"] == name)
-            && local_version_matches(self.links.config, range, member["version"].as_str()))
+            && if config.runner_semantics().npm_compatible_ranges() {
+                WorkspaceSelector::classify(config, range).matches(config, version, true)
+            } else {
+                local_version_matches(config, range, version)
+            })
     }
 
     pub(crate) fn can_omit_empty_importer(&self, id: &str) -> bool {
@@ -654,14 +698,18 @@ impl<'a> WorkspaceLinks<'a> {
             let Some(ids) = self.by_name.get(package) else {
                 return Ok(None);
             };
-            let wildcard = workspace_wildcard(self.config, range);
+            let selector = WorkspaceSelector::classify(self.config, range);
+            // With npm-compatible native ranges, an ordinary range uses
+            // the same local picker. Optional links still need their evidence.
+            let local_picker = workspace.is_some()
+                || (matches!(evidence, LinkEvidence::Unspecified)
+                    && self.config.runner_semantics().npm_compatible_ranges());
             let accepts = |member: &Value| {
-                if workspace.is_none() {
-                    return evidence.accepts(self.config, range, member);
+                if local_picker {
+                    selector.matches(self.config, member["version"].as_str(), false)
+                } else {
+                    evidence.accepts(self.config, range, member)
                 }
-                let version = member["version"].as_str();
-                nonsemver_workspace_match(self.config, range, version, false)
-                    .unwrap_or_else(|| wildcard || self.config.version_matches(range, version))
             };
             let mut matching = ids
                 .iter()
@@ -671,19 +719,11 @@ impl<'a> WorkspaceLinks<'a> {
                 return Ok(None);
             };
             // pnpm selects a version before checking duplicate directories.
-            // Exact versions are normalized, while a partial range such as
-            // `1` still prefers a workspace version spelled exactly `1`.
             let version = |id: &str| self.manifests[id]["version"].as_str().unwrap_or("0.0.0");
-            let normalized = range
-                .parse::<node_semver::Version>()
-                .ok()
-                .map(|v| v.to_string());
-            let exact = normalized
-                .as_deref()
-                .map_or(range, |v| v.split('+').next().unwrap());
+            let exact = selector.preferred_spelling();
             let rank = |v: &str| {
                 (
-                    !wildcard && v == exact,
+                    exact.as_deref() == Some(v),
                     crate::DependencyVersion::parse(v, self.config.runner_semantics()),
                 )
             };
@@ -753,34 +793,19 @@ mod tests {
         ] {
             let config =
                 WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
-            for selector in ["1", "*", "^", "~"] {
-                assert_eq!(
-                    nonsemver_workspace_match(&config, selector, Some("1"), false),
-                    Some(fresh),
-                    "{runner}"
-                );
-                assert_eq!(
-                    nonsemver_workspace_match(&config, selector, Some("1"), true),
-                    Some(frozen),
-                    "{runner}"
-                );
+            let accepts = |selector, version, frozen| {
+                WorkspaceSelector::classify(&config, selector).matches(&config, version, frozen)
+            };
+            for selector in ["1", "*", "^", "~", "next"] {
+                assert_eq!(accepts(selector, Some("1"), false), fresh, "{runner}");
+                assert_eq!(accepts(selector, Some("1"), true), frozen, "{runner}");
             }
             assert_eq!(
-                nonsemver_workspace_match(&config, "2", Some("1"), false),
-                Some(fresh && runner.starts_with("11."))
+                accepts("2", Some("1"), false),
+                fresh && runner.starts_with("11.")
             );
-            assert_eq!(
-                nonsemver_workspace_match(&config, "2", Some("1"), true),
-                Some(false)
-            );
-            assert_eq!(
-                nonsemver_workspace_match(&config, "next", Some("1"), false),
-                Some(fresh)
-            );
-            assert_eq!(
-                nonsemver_workspace_match(&config, "^1", Some("1.2.0"), true),
-                None
-            );
+            assert!(!accepts("2", Some("1"), true));
+            assert!(accepts("^1", Some("1.2.0"), true));
         }
     }
 
