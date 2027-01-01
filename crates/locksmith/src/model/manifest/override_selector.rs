@@ -13,13 +13,6 @@ pub(crate) fn npm_range_grammar(config: &WorkspaceConfig) -> bool {
     config.runner_semantics().npm_range_syntax().is_some()
 }
 
-pub(crate) fn npm_range_valid(range: &str, config: &WorkspaceConfig) -> bool {
-    config
-        .runner_semantics()
-        .npm_range_syntax()
-        .is_some_and(|syntax| NpmRange::parse_with_syntax(range, syntax).is_some())
-}
-
 pub(crate) fn npm_range_membership(
     range: &str,
     version: &str,

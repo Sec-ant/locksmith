@@ -838,7 +838,10 @@ impl<'a> WorkspaceLinks<'a> {
         let (package, range) = self.config.registry_request(name, effective);
         if workspace.is_none()
             && (!links_workspace_packages(self.config)
-                || !(self.config.valid_range(range) || pin::is_dist_tag(range)))
+                || !self
+                    .config
+                    .runner_semantics()
+                    .implicit_workspace_selector(range))
         {
             return fallback();
         }
@@ -912,7 +915,11 @@ impl<'a> WorkspaceLinks<'a> {
                 workspace_request(name, request)
             } else {
                 let (name, range) = self.config.registry_request(name, specifier);
-                if !self.config.valid_range(range) && !pin::is_dist_tag(range) {
+                if !self
+                    .config
+                    .runner_semantics()
+                    .implicit_workspace_selector(range)
+                {
                     return Ok(PinSearch::Ordinary(None));
                 }
                 (name, range)

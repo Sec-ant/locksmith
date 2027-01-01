@@ -239,6 +239,99 @@ fn an_injected_workspace_pin_requires_a_matching_locked_directory() {
 }
 
 #[test]
+fn a_file_catalog_does_not_require_a_workspace_member_under_injection() {
+    let patches = BTreeMap::new();
+    let path = "file:vendor/leaf";
+    let key = "leaf@file:vendor/leaf";
+    for (name, reference) in [("leaf", path), ("alias", key)] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"catalog":{name:path},"injectWorkspacePackages":true,"linkWorkspacePackages":true}),
+            &"12.31.0".parse().unwrap(),
+        ).unwrap();
+        let root = json!({"dependencies":{name:"catalog:"}});
+        let manifests = BTreeMap::from([(".".into(), root.clone())]);
+        let mut doc = json!({
+            "lockfileVersion":"9.0","settings":{"injectWorkspacePackages":true,"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "catalogs":{"default":{name:{"specifier":path,"version":path}}},
+            "importers":{".":{"dependencies":{name:{"specifier":"catalog:","version":reference}}}},
+            "packages":{key:{"resolution":{"type":"directory","directory":"vendor/leaf"}}},
+            "snapshots":{key:{}}
+        });
+        let text = doc.to_string();
+        let input = Lockfile::parse(&text).unwrap();
+        input.validate(Default::default()).unwrap();
+        let context = RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &patches,
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        for result in [
+            repair(&text, &context),
+            merge(
+                &input,
+                &input,
+                &input,
+                Some(&MergeContext {
+                    target: MergeTarget::Ours,
+                    manifests: &manifests,
+                    configurations: [&config; 3],
+                    configuration: &config,
+                    patches: &patches,
+                    registry: None,
+                }),
+            ),
+            converge(
+                &input,
+                &input,
+                &[ManifestChange {
+                    importer: ".",
+                    before: Some(&root),
+                    after: Some(&root),
+                }],
+                ConvergeOptions {
+                    configuration: Some(&config),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let result = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(result.project(), input.project());
+            result
+                .validate_workspace(
+                    &manifests,
+                    &Default::default(),
+                    &config,
+                    &patches,
+                    Default::default(),
+                    |_| Ok(None),
+                )
+                .unwrap();
+        }
+        assert_record_recovery(&input, &context);
+        let mut stale = doc.clone();
+        stale["catalogs"]["default"][name]["version"] = "file:vendor/other".into();
+        let stale = stale.to_string();
+        assert!(
+            Lockfile::parse(&stale)
+                .unwrap()
+                .validate(Default::default())
+                .is_err()
+        );
+        assert_eq!(repair(&stale, &context).unwrap().project(), input.project());
+        doc["packages"][key]["resolution"]["directory"] = "vendor/other".into();
+        assert!(
+            Lockfile::parse(&doc.to_string())
+                .unwrap()
+                .validate(Default::default())
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn injected_catalog_headers_distinguish_bare_and_qualified_directory_pins() {
     let patches = BTreeMap::new();
     for (name, spec) in [

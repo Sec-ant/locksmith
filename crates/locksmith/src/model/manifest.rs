@@ -8,7 +8,7 @@ pub(crate) use file_overrides::check_transitive_file_overrides;
 use override_selector::{DeclarationRange, OverrideRange};
 pub(crate) use override_selector::{
     NpmRange, OverrideParent, native_strict_range, npm_range_grammar, npm_range_membership,
-    npm_range_valid, npm_version_valid, parse_npm_version,
+    npm_version_valid, parse_npm_version,
 };
 
 use std::{

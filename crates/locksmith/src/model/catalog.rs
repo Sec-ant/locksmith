@@ -129,14 +129,21 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
 
     /// Return the header version together with retention evidence, so
     /// callers never need to reinterpret the alias-qualified reference.
-    pub(crate) fn retained_version<'pin>(
+    pub(crate) fn retained_version(
         self,
+        source: &Value,
         name: &str,
         specifier: &str,
-        reference: &'pin str,
+        reference: &'a str,
         recorded: Option<&str>,
         config: &WorkspaceConfig,
-    ) -> Option<&'pin str> {
+    ) -> Option<&'a str> {
+        if self.effective.starts_with("file:") {
+            // The catalog names the file. Only a complete source can attest
+            // the package behind an aliased directory or archive.
+            return file_artifact_matches(source, name, self.effective, reference, None)
+                .then_some(self.effective);
+        }
         let (target, _) = pin::alias(self.effective).unwrap_or((name, self.effective));
         let version = pin::version_from_pin(name, target, pin::package_key(reference))?;
         pin::retains_interpreted_release(
@@ -215,6 +222,9 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
     }
 
     pub(crate) fn version_fits(self, version: &str, recorded_matches: bool) -> bool {
+        if let Some(path) = self.effective.strip_prefix("file:") {
+            return file_version_matches(path, version);
+        }
         let range = pin::alias(self.effective).map_or(self.effective, |(_, range)| range);
         match crate::DependencyRange::parse(range, self.runner) {
             Some(wanted) => crate::DependencyVersion::parse(version, self.runner)
@@ -317,6 +327,11 @@ pub(crate) fn local_consumer<'d>(
     reference: &'d str,
     spec: Option<CatalogSpecifier<'_, '_>>,
 ) -> Option<LocalConsumer<'d>> {
+    // An explicit artifact declaration takes precedence over injection
+    // settings and any stale link left by a previous workspace selection.
+    if spec.is_some_and(|s| s.declared().starts_with("file:")) {
+        return None;
+    }
     if let Some(path) = reference.strip_prefix("link:") {
         return Some(LocalConsumer {
             base: importer,
@@ -335,7 +350,8 @@ pub(crate) fn local_consumer<'d>(
             if let Some(request) = spec.declared().strip_prefix("workspace:").map(str::trim) {
                 request.starts_with('.') || pin::workspace_request(name, request).0 == package
             } else {
-                spec.target_range(name).0 == package
+                let (target, selector) = spec.target_range(name);
+                target == package && spec.runner.implicit_workspace_selector(selector)
             };
         if !matches {
             return None;
@@ -651,6 +667,12 @@ pub(crate) fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Op
     Some(format!("{package}@{candidate}"))
 }
 
+fn file_version_matches(path: &str, version: &str) -> bool {
+    version
+        .strip_prefix("file:")
+        .is_some_and(|v| super::workspace_links::same_path_target(path, v))
+}
+
 fn pin_matches(
     document: &Value,
     name: &str,
@@ -658,6 +680,12 @@ fn pin_matches(
     version: &str,
     reference: &str,
 ) -> bool {
+    if let Some(file) = spec
+        && let Some(path) = file.strip_prefix("file:")
+    {
+        return file_version_matches(path, version)
+            && file_artifact_matches(document, name, file, reference, None);
+    }
     if let Some(url) = spec.filter(|s| is_tarball_url(s)) {
         return tarball_record_matches(document, name, url, reference, version) == Some(true);
     }

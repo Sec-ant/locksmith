@@ -142,7 +142,7 @@ pub(super) fn repair<'a>(
                     resolved_metadata
                         .catalog(catalog, name)
                         .expect("configured catalog")
-                        .retained_version(name, &spec, v, recorded, context.configuration)
+                        .retained_version(doc, name, &spec, v, recorded, context.configuration)
                         .map(|version| (v, version))
                 } else {
                     pin::retains_declared_release(

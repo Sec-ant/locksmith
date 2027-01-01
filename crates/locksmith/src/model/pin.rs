@@ -13,8 +13,7 @@ pub(crate) use selectors::{selector, split_override};
 use crate::{
     WorkspaceConfig,
     model::manifest::{
-        native_strict_range, npm_range_grammar, npm_range_membership, npm_range_valid,
-        npm_version_valid,
+        NpmRange, native_strict_range, npm_range_grammar, npm_range_membership, npm_version_valid,
     },
 };
 pub(crate) use peers::{V13Peers, context_tokens, link_path_peer_id, peer_cycles, suffix_tokens};
@@ -163,6 +162,22 @@ pub(crate) fn pinned_specifier<'a>(
     }
 }
 
+impl crate::RunnerSemantics<'_> {
+    fn valid_range(self, range: &str) -> bool {
+        if let Some(syntax) = self.npm_range_syntax() {
+            NpmRange::parse_with_syntax(range, syntax).is_some()
+        } else if self.strict_native_semver_ranges() {
+            native_strict_range(range).is_some()
+        } else {
+            range.parse::<node_semver::Range>().is_ok()
+        }
+    }
+
+    pub(super) fn implicit_workspace_selector(self, selector: &str) -> bool {
+        is_dist_tag(selector) || self.valid_range(selector)
+    }
+}
+
 impl WorkspaceConfig {
     /// pnpm 11.1 added npm:<range> as shorthand for a range on the dependency's own name.
     /// Native alias disambiguation uses the strict range predicate, before
@@ -179,13 +194,7 @@ impl WorkspaceConfig {
     }
 
     pub(crate) fn valid_range(&self, range: &str) -> bool {
-        if npm_range_grammar(self) {
-            npm_range_valid(range, self)
-        } else if self.runner_semantics().strict_native_semver_ranges() {
-            native_strict_range(range).is_some()
-        } else {
-            range.parse::<node_semver::Range>().is_ok()
-        }
+        self.runner_semantics().valid_range(range)
     }
 
     pub(crate) fn version_matches(&self, range: &str, version: Option<&str>) -> bool {
