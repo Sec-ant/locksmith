@@ -1,6 +1,11 @@
-use super::{assert_success, cfg};
+use super::{
+    assert_success, cfg, frozen, offline, read_lock, record_recovery::assert_record_recovery,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use locksmith::{ConvergeOptions, FormatOptions, Lockfile, ManifestChange, converge};
+use locksmith::{
+    ConvergeOptions, FormatOptions, Lockfile, ManifestChange, RepairContext, Value,
+    WorkspaceConfig, converge,
+};
 use proptest::prelude::*;
 use serde_json::json;
 use sha2::{Digest, Sha512};
@@ -375,12 +380,12 @@ pub(super) fn native_install(dir: &Path, store: &Path, registry: &str, frozen: b
 }
 
 fn prepare(dir: &Path, case: PeerEdit, host: u8, pin_leaf: bool, registry: &str) {
-    fs::create_dir_all(dir).unwrap();
     let mut config = case.configuration(host);
     config["packages"] = json!(["apps/*"]);
     config["registry"] = registry.into();
     config["minimumReleaseAge"] = 0.into();
-    for (name, mut manifest) in case.manifests() {
+    let mut manifests = case.manifests();
+    for (name, manifest) in &mut manifests {
         if name == "." {
             // pnpm 9 reads overrides from the root manifest.
             manifest["pnpm"]["overrides"] = config["overrides"].clone();
@@ -388,15 +393,40 @@ fn prepare(dir: &Path, case: PeerEdit, host: u8, pin_leaf: bool, registry: &str)
         if pin_leaf {
             manifest["dependencies"]["leaf"] = "1.0.0".into();
         }
+    }
+    write_workspace(dir, &manifests, &config);
+}
+
+pub(super) fn write_workspace(dir: &Path, manifests: &BTreeMap<String, Value>, config: &Value) {
+    fs::create_dir_all(dir).unwrap();
+    for (name, manifest) in manifests {
         let path = dir.join(name);
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("package.json"), manifest.to_string()).unwrap();
     }
     fs::write(
         dir.join("pnpm-workspace.yaml"),
-        serde_saphyr::to_string(&config).unwrap(),
+        serde_saphyr::to_string(config).unwrap(),
     )
     .unwrap();
+}
+
+pub(super) fn recover_native(
+    parent: &Lockfile,
+    manifests: &BTreeMap<String, Value>,
+    configuration: &WorkspaceConfig,
+) -> Lockfile {
+    assert_record_recovery(
+        parent,
+        &RepairContext {
+            manifests,
+            configuration,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
 }
 
 fn compare(case: PeerEdit) {
@@ -438,19 +468,23 @@ fn compare(case: PeerEdit) {
         .unwrap();
         case.assert_bindings(out.project().unwrap(), case.after, "1.0.0");
         case.assert_peer_instances(candidate.project().unwrap(), out.project().unwrap());
-        let lock = out.to_yaml(FormatOptions::default()).unwrap();
+        let recovered = recover_native(&candidate, &manifests, &after);
         // A separate workspace starts without candidate node_modules links.
-        // Only the converged lock and shared store can determine its peer graph.
-        let frozen = tmp.path().join("frozen");
-        prepare(&frozen, case, case.after, false, registry);
-        fs::write(frozen.join("pnpm-lock.yaml"), &lock).unwrap();
-        native_install(&frozen, &store, registry, true);
-        // Ask Node which providers the installed consumer actually resolves.
-        let observed = Command::new("node")
-            .current_dir(&frozen)
-            .args([
-                "-e",
-                r#"
+        for (dir, result, leaf) in [
+            ("frozen", &out, "1.0.0"),
+            ("recovered", &recovered, "1.2.0"),
+        ] {
+            let lock = result.to_yaml(FormatOptions::default()).unwrap();
+            let frozen = tmp.path().join(dir);
+            prepare(&frozen, case, case.after, false, registry);
+            fs::write(frozen.join("pnpm-lock.yaml"), &lock).unwrap();
+            native_install(&frozen, &store, registry, true);
+            // Ask Node which providers the installed consumer actually resolves.
+            let observed = Command::new("node")
+                .current_dir(&frozen)
+                .args([
+                    "-e",
+                    r#"
             const { createRequire } = require('node:module');
             const { resolve } = require('node:path');
             const paths = process.argv.slice(1).map(id => {
@@ -461,24 +495,26 @@ fn compare(case: PeerEdit) {
             });
             console.log(JSON.stringify(paths));
         "#,
-            ])
-            .args(manifests.keys())
-            .output()
-            .unwrap();
-        assert!(
-            observed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&observed.stderr)
-        );
-        let installed_pins: Vec<[String; 2]> = serde_json::from_slice(&observed.stdout).unwrap();
-        assert_eq!(
-            installed_pins,
-            vec![[peers::version(case.after), "1.0.0".to_owned()]; manifests.len()]
-        );
-        assert_eq!(
-            fs::read_to_string(frozen.join("pnpm-lock.yaml")).unwrap(),
-            lock
-        );
+                ])
+                .args(manifests.keys())
+                .output()
+                .unwrap();
+            assert!(
+                observed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&observed.stderr)
+            );
+            let installed_pins: Vec<[String; 2]> =
+                serde_json::from_slice(&observed.stdout).unwrap();
+            assert_eq!(
+                installed_pins,
+                vec![[peers::version(case.after), leaf.to_owned()]; manifests.len()]
+            );
+            assert_eq!(
+                fs::read_to_string(frozen.join("pnpm-lock.yaml")).unwrap(),
+                lock
+            );
+        }
     });
 }
 
@@ -492,4 +528,140 @@ proptest! {
     ) {
         compare(PeerEdit {workspaces, before, after: (before + delta) % 3, optional, direct, catalog});
     }
+}
+
+fn recover_injected_workspace(
+    raw: &Value,
+    manifests: &BTreeMap<String, Value>,
+    path: &[&str],
+) -> Lockfile {
+    let tmp = tempfile::tempdir().unwrap();
+    let prepare = |folder: &str| {
+        let dir = tmp.path().join(folder);
+        write_workspace(&dir, manifests, raw);
+        if super::pnpm_version().major() == 9 {
+            fs::write(
+                dir.join(".npmrc"),
+                "dedupe-injected-deps=false\nlink-workspace-packages=true\n",
+            )
+            .unwrap();
+        }
+        dir
+    };
+    let original = prepare("native");
+    offline(
+        &original,
+        &["install", "--lockfile-only", "--no-frozen-lockfile"],
+    );
+    let native = read_lock(&original);
+    let recovered = recover_native(&native, manifests, &cfg(raw));
+    let dir = prepare("frozen");
+    assert!(frozen(&dir, &recovered).documents_equal(&native));
+    let installed = Command::new("node")
+        .current_dir(dir.join("app"))
+        .args([
+            "-e",
+            r#"
+            const { createRequire } = require('node:module');
+            let file = require.resolve('./package.json');
+            for (const name of process.argv.slice(1))
+                file = createRequire(file).resolve(name + '/package.json');
+            console.log(JSON.stringify(require(file)));
+            "#,
+        ])
+        .args(path)
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&installed.stdout).unwrap(),
+        manifests["lib"]
+    );
+    native
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and Node"]
+fn injected_workspace_record_recovery() {
+    let runner = super::pnpm_version();
+    let mut cases = vec![
+        ("lib", "workspace:^1", "1.0.0"),
+        ("lib", "^1", "1.0.0"),
+        ("alias", "workspace:lib@^1", "1.0.0"),
+        ("alias", "npm:lib@^1", "1.0.0"),
+    ];
+    if locksmith::RunnerSemantics::for_version(Some(runner)).nonsemver_workspace_links(true) {
+        cases.push(("alias", "workspace:lib@1", "1"));
+    }
+    for (name, spec, version) in cases {
+        for catalog in [false, true] {
+            // pnpm 9 and 10 reject workspace: declarations in catalogs.
+            if catalog && runner.major() < 11 && spec.starts_with("workspace:") {
+                continue;
+            }
+            let mut raw = json!({
+                "packages":["app", "lib"], "linkWorkspacePackages":true, "dedupeInjectedDeps":false
+            });
+            let declared = if catalog {
+                raw["catalog"][name] = spec.into();
+                "catalog:"
+            } else {
+                spec
+            };
+            let manifests = BTreeMap::from([
+                (".".into(), json!({"name":"root","private":true})),
+                ("lib".into(), json!({"name":"lib","version":version})),
+                (
+                    "app".into(),
+                    json!({"name":"app","dependencies":{name:declared},
+                        "dependenciesMeta":{name:{"injected":true}}}),
+                ),
+            ]);
+            let native = recover_injected_workspace(&raw, &manifests, &[name]);
+            assert!(
+                native.project().unwrap()["snapshots"]
+                    .get("lib@file:lib")
+                    .is_some(),
+                "{name}@{spec}, catalog={catalog}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and Node"]
+fn injected_workspace_record_recovery_with_a_transitive_alias() {
+    // Both the bridge importer and its injected snapshot refer to the same
+    // missing lib. The bridge sorts first, before lib has been restored.
+    let raw = json!({
+        "packages":["app","bridge","lib"], "linkWorkspacePackages":true, "dedupeInjectedDeps":false
+    });
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"name":"root","private":true})),
+        ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+        (
+            "bridge".into(),
+            json!({"name":"bridge","version":"1.0.0","dependencies":{"choice":"workspace:lib@1"},
+                "dependenciesMeta":{"choice":{"injected":true}}}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"bridge":"workspace:*"},
+                "dependenciesMeta":{"bridge":{"injected":true}}}),
+        ),
+    ]);
+    let native = recover_injected_workspace(&raw, &manifests, &["bridge", "choice"]);
+    let doc = native.project().unwrap();
+    assert_eq!(
+        doc["importers"]["bridge"]["dependencies"]["choice"]["version"],
+        "lib@file:lib"
+    );
+    assert_eq!(
+        doc["snapshots"]["bridge@file:bridge"]["dependencies"]["choice"],
+        "lib@file:lib"
+    );
 }

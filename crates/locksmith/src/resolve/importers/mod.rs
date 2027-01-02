@@ -26,19 +26,80 @@ pub(super) struct SelectedImporters {
 
 struct Pin {
     side: usize,
-    resolution: PinResolution,
+    resolution: PinResolution<String>,
     // A pin borrowed from another context must check every visible provider.
     borrowed: bool,
 }
 
-/// A local link has no registered snapshot identity. Keep the selected
-/// workspace reference and the full instance key together for registry pins.
-enum PinResolution {
-    Link(String),
+/// Selection owns the pin. Repair borrows the final reference and the exact
+/// snapshot record it names after peer rebinding, patching and deduplication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinResolution<S> {
+    Link(S),
     Snapshot {
-        key: pin::SnapshotKey<String>,
-        reference: String,
+        key: pin::SnapshotKey<S>,
+        reference: S,
     },
+}
+
+impl<S> PinResolution<S> {
+    pub(crate) fn reference(&self) -> &S {
+        match self {
+            Self::Link(reference) | Self::Snapshot { reference, .. } => reference,
+        }
+    }
+
+    fn snapshot_key(&self) -> Option<&pin::SnapshotKey<S>> {
+        match self {
+            Self::Link(_) => None,
+            Self::Snapshot { key, .. } => Some(key),
+        }
+    }
+}
+
+impl<'a> PinResolution<&'a str> {
+    /// Rebinding a peer can change the instance, never the retained package.
+    pub(crate) fn instance_of(
+        self,
+        package: pin::PackageKey<&str>,
+    ) -> Option<(pin::SnapshotKey<&'a str>, &'a str)> {
+        match self {
+            Self::Snapshot { key, reference } if key.package() == package => Some((key, reference)),
+            _ => None,
+        }
+    }
+}
+
+impl super::ResolvedProject {
+    /// Borrow only the requested edge from the finished graph. The selected
+    /// spelling belongs to this source, never to the damaged destination.
+    pub(crate) fn pin(
+        &self,
+        id: &str,
+        group: &str,
+        name: &str,
+    ) -> Result<PinResolution<&str>, LockfileError> {
+        let doc = self.document();
+        let pin = pin::ImporterReference::from_record(&doc["importers"][id][group][name])
+            .ok_or_else(|| {
+                missing(
+                    &["importers", id, group, name],
+                    "no resolved dependency for the final declaration",
+                )
+            })?;
+        let reference = pin.as_str();
+        let Some(locator) = pin.snapshot() else {
+            return Ok(PinResolution::Link(reference));
+        };
+        let (key, _) = schema::resolve_snapshot_record(
+            name,
+            locator,
+            graph::section(doc, "snapshots"),
+            &mut String::new(),
+        )
+        .expect("resolver checked the final importer edge");
+        Ok(PinResolution::Snapshot { key, reference })
+    }
 }
 
 impl Pin {
@@ -64,16 +125,11 @@ impl Pin {
     }
 
     fn reference(&self) -> &str {
-        match &self.resolution {
-            PinResolution::Link(reference) | PinResolution::Snapshot { reference, .. } => reference,
-        }
+        self.resolution.reference()
     }
 
     fn snapshot_key(&self) -> Option<&pin::SnapshotKey<String>> {
-        match &self.resolution {
-            PinResolution::Link(_) => None,
-            PinResolution::Snapshot { key, .. } => Some(key),
-        }
+        self.resolution.snapshot_key()
     }
 }
 
@@ -103,25 +159,23 @@ pub(super) fn select(
             .filter(|(id, _)| id.as_str() != "."),
     ) {
         let mut declarations = manifest::declarations(package, &overrides, id)?;
-        manifest::account_for_platforms(
-            &mut declarations,
-            context.configuration,
-            id,
-            &sources.documents(),
-            context.registry,
-            &selector.workspace_packages,
-        );
-        let mut record = importer_metadata(id, package, sources, &overrides, &declarations)?;
         let recorded = sources
             .documents()
             .map(|doc| RecordedImporter::new(doc, id));
         let mut roots = BTreeMap::new();
+        let mut omitted = Vec::new();
         for (name, (group, specifier)) in &declarations {
+            let declaration = selector.workspace_packages.classify(id, name, specifier)?;
+            let Some(evidence) =
+                declaration.platform_evidence(group, &sources.documents(), context.registry)
+            else {
+                omitted.push(*name);
+                continue;
+            };
             let selected = selector.select(
-                name,
+                &declaration,
                 group,
-                specifier,
-                id,
+                evidence,
                 &recorded,
                 preferences.preferred_importer(id, name, context.target.other_index()),
             );
@@ -135,6 +189,10 @@ pub(super) fn select(
         if missing_requests.first.is_some() {
             continue;
         }
+        for name in omitted {
+            declarations.remove(name);
+        }
+        let mut record = importer_metadata(id, package, sources, &overrides, &declarations)?;
         let previous_scopes: [BTreeMap<String, String>; 4] = std::array::from_fn(|side| {
             let global = context
                 .configurations
@@ -953,6 +1011,46 @@ mod witness_contracts {
     use crate::{
         MergeTarget, WorkspaceConfig, model::config::ResolutionCompatibility, resolve::GraphSource,
     };
+
+    #[test]
+    fn resolved_pins_keep_the_importer_spelling_and_the_final_instance() {
+        let instance = "lib@1.0.0(host@2.0.0)";
+        let doc = json!({
+            "lockfileVersion": "9.0",
+            "importers": {".": {"dependencies":{
+                "alias": {"specifier":"npm:lib@1","version":instance},
+                "host": {"specifier":"2","version":"2.0.0"},
+                "local": {"specifier":"workspace:*","version":"link:local"}
+            }}, "local": {}},
+            "packages": {
+                "lib@1.0.0":{"resolution":{"integrity":"sha512-lib"},"peerDependencies":{"host":"2"}},
+                "host@2.0.0":{"resolution":{"integrity":"sha512-host"}}
+            },
+            "snapshots": {instance:{"dependencies":{"host":"2.0.0"}},"host@2.0.0":{}}
+        });
+        let lock = crate::Lockfile::parse(&doc.to_string()).unwrap();
+        lock.validate(Default::default()).unwrap();
+        let project = crate::resolve::ResolvedProject(lock);
+        let pin = |name| project.pin(".", "dependencies", name);
+        for (name, reference, key) in [
+            ("alias", instance, instance),
+            ("host", "2.0.0", "host@2.0.0"),
+        ] {
+            assert_eq!(
+                pin(name).unwrap(),
+                PinResolution::Snapshot {
+                    key: pin::SnapshotKey::from_record(key),
+                    reference,
+                }
+            );
+        }
+        assert_eq!(pin("local").unwrap(), PinResolution::Link("link:local"));
+        let lib = pin::PackageKey::from_record("lib@1.0.0");
+        assert!(pin("alias").unwrap().instance_of(lib).is_some());
+        assert!(pin("host").unwrap().instance_of(lib).is_none());
+        assert!(pin("local").unwrap().instance_of(lib).is_none());
+        assert!(pin("absent").is_err());
+    }
 
     fn sources<'a>(docs: [&'a Value; 4], config: &'a WorkspaceConfig) -> GraphSources<'a> {
         GraphSources {

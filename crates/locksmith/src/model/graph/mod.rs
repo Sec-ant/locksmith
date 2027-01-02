@@ -103,17 +103,24 @@ impl DependencyClosure {
 
 pub(crate) use schema::{linked_importer, section, snapshot_key};
 
-/// A missing snapshot has no index entry to disambiguate a full registry alias.
+/// A surviving package record can attest a full alias even when the
+/// snapshot is missing. Existing snapshot spellings always take precedence.
 pub(crate) fn repair_snapshot_key(
     name: &str,
-    reference: &str,
-    snapshots: Option<&Map<String, Value>>,
-) -> String {
-    let key = snapshot_key(name, reference, snapshots);
-    if !snapshots.is_some_and(|m| m.contains_key(&key))
-        && crate::RegistryRequest::manifest(reference).is_some()
+    reference: pin::SnapshotLocator<'_>,
+    doc: &Value,
+) -> pin::SnapshotKey<String> {
+    let snapshots = section(doc, "snapshots");
+    let key = schema::typed_snapshot_key(name, reference, snapshots);
+    if snapshots.is_some_and(|m| m.contains_key(key.as_str())) {
+        return key;
+    }
+    let full = pin::SnapshotKey::from_record(reference.as_str());
+    if crate::RegistryRequest::manifest(reference.as_str()).is_some()
+        || (doc["packages"].get(full.package().as_str()).is_some()
+            && doc["packages"].get(key.package().as_str()).is_none())
     {
-        reference.to_owned()
+        full.to_owned()
     } else {
         key
     }

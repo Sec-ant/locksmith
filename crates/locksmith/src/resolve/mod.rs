@@ -18,6 +18,7 @@ mod rewrite;
 mod workspace_peers;
 
 pub(crate) use assembly::PeerSources;
+pub(crate) use importers::PinResolution;
 pub(crate) use locked_subtree::{
     DirectBindings, adopted_paths, compatible_peer_releases, immutable_subtree,
     resolved as resolved_snapshot,
@@ -155,12 +156,26 @@ pub(crate) fn project_documents(locks: [&Lockfile; 3]) -> Result<[&Value; 3], Lo
     Ok([base?, ours?, theirs?])
 }
 
+/// A contextual resolution ready to supply repair evidence. Only the
+/// resolver can construct it, after validating all final references.
+pub(crate) struct ResolvedProject(Lockfile);
+
+impl ResolvedProject {
+    pub(crate) fn document(&self) -> &Value {
+        self.0.project().expect("resolved project")
+    }
+
+    pub(crate) fn lockfile(&self) -> &Lockfile {
+        &self.0
+    }
+}
+
 pub(crate) fn resolve_project(
     locks: [&Lockfile; 3],
     projects: Option<[&Value; 3]>,
     context: &MergeContext<'_>,
     directories: directories::Inputs<'_>,
-) -> Result<Lockfile, LockfileError> {
+) -> Result<ResolvedProject, LockfileError> {
     resolve_sources(
         locks,
         context,
@@ -168,6 +183,7 @@ pub(crate) fn resolve_project(
         None,
         directories,
     )
+    .map(ResolvedProject)
 }
 
 struct MissingRequests<'a> {

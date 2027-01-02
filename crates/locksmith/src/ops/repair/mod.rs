@@ -176,7 +176,7 @@ impl RepairInput {
             return Self::parse_for_pnpm(text, version);
         }
         let witness = resolve::resolve_project(locks, None, context, Default::default())?;
-        Self::decode(text, witness.project(), version)
+        Self::decode(text, Some(witness.document()), version)
     }
 
     /// Supply the absolute lockfile directory for comparing local file overrides.
@@ -430,7 +430,7 @@ impl RepairInput {
                 if matches!(result, Cow::Borrowed(_)) {
                     break;
                 }
-                let Some(reconcile) = peer_dependents::plan(&result, &evidence, &restored_peers)?
+                let Some(reconcile) = peer_dependents::plan(&scope, &evidence, &restored_peers)?
                 else {
                     if let Some(links) = &links
                         && !changed_links.is_empty()
@@ -544,7 +544,7 @@ fn visit_reachable(
     {
         enqueue(doc, "importers", id, importer, evidence, &mut pending)?;
     }
-    let mut donor: Option<Lockfile> = None;
+    let mut donor: Option<resolve::ResolvedProject> = None;
     while !pending.is_empty() {
         let mut deferred = BTreeSet::new();
         while let Some(key) = pending.pop_first() {
@@ -560,9 +560,9 @@ fn visit_reachable(
                 };
                 if let Some(record) = evidence.record(doc, section, id)? {
                     if donor.as_ref().is_some_and(|d| {
-                        d.project().expect("resolved project")[section].get(id)
-                            != Some(&record.value)
-                            || evidence::record_peers(d, doc, section, id) != record.peers.as_ref()
+                        d.document()[section].get(id) != Some(&record.value)
+                            || evidence::record_peers(d.lockfile(), doc, section, id)
+                                != record.peers.as_ref()
                     }) {
                         donor = None;
                     }
@@ -571,7 +571,7 @@ fn visit_reachable(
                     deferred.insert((section, id.to_owned()));
                 }
             }
-            enqueue_snapshot(doc, &key, links, &mut pending, changed_links)?;
+            enqueue_snapshot(doc, &key, evidence, links, &mut pending, changed_links)?;
         }
         if deferred.is_empty() {
             break;
@@ -588,8 +588,8 @@ fn visit_reachable(
             doc.to_mut()["importers"] = repaired;
             result?;
         }
-        let donor = evidence.resolved_lock(doc, &mut donor)?;
-        let resolved = donor.project().expect("resolved project");
+        let donor = evidence.resolved(doc, &mut donor)?;
+        let resolved = donor.document();
         for (section, key) in deferred {
             let record = resolved[section].get(&key).ok_or_else(|| {
                 crate::resolve::published::missing_locked(
@@ -605,14 +605,21 @@ fn visit_reachable(
                     )
                 })
             })?;
-            let peers = evidence::record_peers(donor, doc, section, &key).cloned();
+            let peers = evidence::record_peers(donor.lockfile(), doc, section, &key).cloned();
             evidence::RestoredRecord {
                 value: record.clone(),
                 peers,
             }
             .install(doc.to_mut(), section, &key, restored_peers);
             if section == "snapshots" {
-                enqueue_snapshot(doc, &key, links, &mut pending, changed_links)?;
+                enqueue_snapshot(
+                    doc,
+                    &key,
+                    Some(evidence),
+                    links,
+                    &mut pending,
+                    changed_links,
+                )?;
             }
         }
     }
@@ -622,6 +629,7 @@ fn visit_reachable(
 fn enqueue_snapshot(
     doc: &mut Cow<'_, Value>,
     key: &str,
+    evidence: Option<&Evidence<'_>>,
     links: Option<&fixed_links::FixedLinks<'_>>,
     pending: &mut BTreeSet<String>,
     changed_links: &mut Vec<fixed_links::ReplacedLink>,
@@ -630,7 +638,7 @@ fn enqueue_snapshot(
         links.repair_snapshot(doc, key, changed_links)?;
     }
     if let Some(snapshot) = doc["snapshots"].get(key) {
-        enqueue(doc, "snapshots", key, snapshot, None, pending)?;
+        enqueue(doc, "snapshots", key, snapshot, evidence, pending)?;
     }
     Ok(())
 }
@@ -640,11 +648,10 @@ fn enqueue(
     section: &str,
     id: &str,
     record: &Value,
-    roots: Option<&Evidence<'_>>,
+    evidence: Option<&Evidence<'_>>,
     pending: &mut BTreeSet<String>,
 ) -> Result<(), LockfileError> {
     let mut issues = Vec::new();
-    let snapshots = graph::section(doc, "snapshots");
     for (_, name, version) in graph::references(
         record,
         DocumentKind::Project,
@@ -653,14 +660,17 @@ fn enqueue(
         true,
         &mut issues,
     ) {
-        if version.starts_with("link:") {
+        let Some(locator) = pin::SnapshotLocator::from_raw(version) else {
             continue;
-        }
-        let key = roots
-            .and_then(|r| r.selected_root(name, version))
-            .map(|key| key.as_str().to_owned())
-            .unwrap_or_else(|| graph::repair_snapshot_key(name, version, snapshots));
-        pending.insert(key);
+        };
+        // Both importer and snapshot edges use the project's single
+        // snapshot index. A missing edge must resolve the same way from
+        // every owner, even before the selected record has been installed.
+        let key = evidence
+            .and_then(|r| r.selected_instance(name, version))
+            .cloned()
+            .unwrap_or_else(|| graph::repair_snapshot_key(name, locator, doc));
+        pending.insert(key.into_string());
     }
     if !issues.is_empty() {
         return Err(LockfileError::InvalidGraph(issues));

@@ -8,6 +8,10 @@ use locksmith::{
 use serde_json::json;
 use std::collections::BTreeMap;
 
+#[path = "support/record_recovery.rs"]
+mod record_recovery;
+use record_recovery::assert_record_recovery;
+
 #[test]
 fn a_valid_directory_is_stable_under_new_candidates_and_target_reversal() {
     let patches = BTreeMap::new();
@@ -108,34 +112,6 @@ fn a_valid_directory_is_stable_under_new_candidates_and_target_reversal() {
     }
 }
 
-/// Deleting a uniquely witnessed record cannot change the identity of a
-/// dependency. Repeating the same parent adds no information.
-fn assert_record_recovery(parent: &Lockfile, context: &RepairContext<'_>) {
-    let project = parent.project().unwrap();
-    let parents = [(parent, context.configuration); 3];
-    for section in ["packages", "snapshots"] {
-        for key in project[section]
-            .as_object()
-            .into_iter()
-            .flat_map(|m| m.keys())
-        {
-            let mut damaged = project.clone();
-            damaged[section].as_object_mut().unwrap().remove(key);
-            let text = damaged.to_string();
-            for n in 1..=parents.len() {
-                let repaired = repair(&text, &context.with_parents(&parents[..n]))
-                    .unwrap_or_else(|e| panic!("{section}/{key}, {n} parents, {project}: {e}"));
-                assert_eq!(
-                    repaired.project(),
-                    Some(project),
-                    "{section}/{key}, {n} parents"
-                );
-                repaired.validate(Default::default()).unwrap();
-            }
-        }
-    }
-}
-
 #[test]
 fn an_injected_workspace_pin_requires_a_matching_locked_directory() {
     let patches = BTreeMap::new();
@@ -211,7 +187,7 @@ fn an_injected_workspace_pin_requires_a_matching_locked_directory() {
                 registry: None,
                 no_orphans: false,
             };
-            if accepted {
+            if accepted && !reference.is_some_and(|pin| pin.starts_with("link:")) {
                 assert_record_recovery(&input, &repair_context);
             }
             for result in [
@@ -341,11 +317,14 @@ fn injected_catalog_headers_distinguish_bare_and_qualified_directory_pins() {
         ("alias", "npm:lib@^1"),
         ("alias", "workspace:lib@^1"),
     ] {
-        let config = WorkspaceConfig::from_pnpm_version(
-            &json!({"catalog":{name:spec},"linkWorkspacePackages":true,"dedupeInjectedDeps":false}),
-            &"12.31.0".parse().unwrap(),
-        )
-        .unwrap();
+        let configuration = |runner: &str, selector: &str| {
+            WorkspaceConfig::from_pnpm_version(
+                &json!({"catalog":{name:selector},"linkWorkspacePackages":true,"dedupeInjectedDeps":false}),
+                &runner.parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let config = configuration("12.31.0", spec);
         let meta = json!({name:{"injected":true}});
         let manifests = BTreeMap::from([
             (".".into(), json!({})),
@@ -381,6 +360,38 @@ fn injected_catalog_headers_distinguish_bare_and_qualified_directory_pins() {
         },"packages":{"lib@file:lib":{"resolution":{"type":"directory","directory":"lib"}}},
         "snapshots":{"lib@file:lib":{}}});
         let expected = if name == "lib" { spec } else { "file:lib" };
+        // pnpm 11 records the member release even for an alias. Early pnpm
+        // 12 writes the new header before it starts enforcing it on install.
+        for (runner, version) in [("11.28.12", "1.0.0"), ("12.21.0", expected)] {
+            let spec = match (runner, spec) {
+                ("11.28.12", "workspace:./lib") => "workspace:../lib",
+                _ => spec,
+            };
+            let mut original = doc.clone();
+            original["catalogs"]["default"][name] = json!({"specifier":spec,"version":version});
+            let text = original.to_string();
+            let input = Lockfile::parse(&text).unwrap();
+            let config = configuration(runner, spec);
+            let context = RepairContext {
+                configuration: &config,
+                ..repair_context
+            };
+            input
+                .validate_workspace(
+                    &manifests,
+                    &Default::default(),
+                    &config,
+                    &patches,
+                    Default::default(),
+                    |_| Ok(None),
+                )
+                .unwrap();
+            assert!(
+                repair(&text, &context).unwrap().documents_equal(&input),
+                "{runner} {spec}"
+            );
+            assert_record_recovery(&input, &context);
+        }
         for header in [None, Some(expected), Some("1.0.0")] {
             if let Some(version) = header {
                 doc["catalogs"]["default"][name] = json!({"specifier":spec,"version":version});

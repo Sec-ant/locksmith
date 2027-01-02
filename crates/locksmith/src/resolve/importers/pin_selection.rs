@@ -8,7 +8,9 @@ use crate::{
         graph, patch,
         pin::{self, reference},
         schema,
-        workspace_links::{LinkEvidence, PinSearch, prefers_member, same_link_pin},
+        workspace_links::{
+            LinkEvidence, PinSearch, WorkspaceDeclaration, prefers_member, same_link_pin,
+        },
     },
 };
 
@@ -21,10 +23,8 @@ enum CandidatePass {
 
 #[derive(Clone, Copy)]
 struct ImporterDependency<'a> {
-    id: &'a str,
     recorded: &'a [RecordedImporter<'a>; 4],
-    name: &'a str,
-    declared: &'a str,
+    declaration: &'a WorkspaceDeclaration<'a>,
     specifier: &'a str,
     release: Option<pin::PackageKey<&'a str>>,
 }
@@ -32,10 +32,9 @@ struct ImporterDependency<'a> {
 impl PinSelector<'_, '_> {
     pub(super) fn select(
         &self,
-        name: &str,
+        declaration: &WorkspaceDeclaration<'_>,
         group: &str,
-        specifier: &str,
-        id: &str,
+        evidence: LinkEvidence<'_>,
         recorded: &[RecordedImporter<'_>; 4],
         preferred: Option<usize>,
     ) -> Result<Pin, LockfileError> {
@@ -43,22 +42,19 @@ impl PinSelector<'_, '_> {
             context,
             sources,
             output,
-            workspace_packages,
+            ..
         } = self;
         let docs = sources.documents();
         let configuration = context.configuration;
-        let evidence =
-            workspace_packages.link_evidence(id, group, name, specifier, &docs, context.registry);
+        let (id, name) = (declaration.importer(), declaration.name());
         let target = context.target.index();
         let ordered = self.source_order(preferred).map(|side| docs[side]);
-        let search = workspace_packages.resolve(name, specifier, id, group, evidence, ordered)?;
-        let declared = specifier;
+        let search = declaration.resolve(group, evidence, ordered)?;
+        let declared = declaration.declared();
         let specifier = configuration.registry_specifier(declared);
         let mut dependency = ImporterDependency {
-            id,
             recorded,
-            name,
-            declared,
+            declaration,
             specifier,
             release: None,
         };
@@ -162,35 +158,35 @@ impl PinSelector<'_, '_> {
         dependency: ImporterDependency<'_>,
     ) -> Option<pin::PackageKey<String>> {
         let doc = self.sources.inputs[self.context.target.index()].document;
-        let importer = doc["importers"].get(dependency.id)?;
-        let snapshots = graph::section(doc, "snapshots");
+        let name = dependency.declaration.name();
+        let importer = doc["importers"].get(dependency.declaration.importer())?;
         let dep = schema::DEPENDENCY_GROUPS
             .iter()
-            .find_map(|group| importer[*group].get(dependency.name))?;
+            .find_map(|group| importer[*group].get(name))?;
         let reference = pin::ImporterReference::from_record(dep)?;
         let locator = reference.snapshot()?;
-        let key = pin::SnapshotKey::from_record_owned(graph::repair_snapshot_key(
-            dependency.name,
-            locator.as_str(),
-            snapshots,
-        ));
+        let key = graph::repair_snapshot_key(name, locator, doc);
         let reference = reference.as_str();
         let config = self.context.configuration;
-        let range = config.catalog_specifier(dependency.name, dependency.specifier)?;
+        let catalog = dependency.declaration.catalog().is_some();
+        let range = if catalog {
+            dependency.declaration.effective()
+        } else {
+            dependency.specifier
+        };
         let release = key.package();
-        let request = if schema::catalog_name(dependency.specifier).is_some() {
-            self.sources
-                .registry_request(dependency.name, dependency.specifier)
+        let request = if catalog {
+            self.sources.registry_request(name, dependency.specifier)
         } else {
             RegistryRequest::version(
-                dependency.name,
+                name,
                 pin::pinned_specifier(range, reference, Some(config)),
                 config.runner_semantics(),
             )
         }?;
         (RegistryRequest::manifest(release.as_str())?.name() == request.name()
             && pin::retains_declared_release(
-                dependency.name,
+                name,
                 dependency.specifier,
                 range,
                 reference,
@@ -272,7 +268,8 @@ impl PinSelector<'_, '_> {
         pass: CandidatePass,
         unpatched: &mut Option<Pin>,
     ) -> Option<Pin> {
-        let ImporterDependency { id, name, .. } = dependency;
+        let name = dependency.declaration.name();
+        let id = dependency.declaration.importer();
         let source = &self.sources.inputs[side];
         let importer = source.document.get("importers")?.get(id)?;
         let snapshots = graph::section(source.document, "snapshots");
@@ -287,13 +284,11 @@ impl PinSelector<'_, '_> {
             let key = graph::snapshot_key(name, reference, snapshots);
             let matches_specifier = if let Some(release) = dependency.release {
                 pin::SnapshotKey::from_record(&key).package() == release
-            } else if let Some(accepted) = self.workspace_packages.accepts_local_pin(
-                &dependency.recorded[side],
-                name,
-                dependency.declared,
-                dep,
-                local,
-            ) {
+            } else if let Some(accepted) =
+                dependency
+                    .declaration
+                    .accepts_local_pin(&dependency.recorded[side], dep, local)
+            {
                 accepted
             } else {
                 self.sources.accepts_pin_from(
@@ -373,12 +368,9 @@ impl PinSelector<'_, '_> {
         side: usize,
         pass: CandidatePass,
     ) -> Option<Pin> {
-        let ImporterDependency {
-            id,
-            name,
-            specifier,
-            ..
-        } = dependency;
+        let name = dependency.declaration.name();
+        let id = dependency.declaration.importer();
+        let specifier = dependency.specifier;
         let docs = self.sources.documents();
         let mainline = docs[self.context.target.index()];
         let old = preference::dependency(mainline, id, name)?;
@@ -427,9 +419,8 @@ impl PinSelector<'_, '_> {
         pass: CandidatePass,
         unpatched: &mut Option<Pin>,
     ) -> Option<Pin> {
-        let ImporterDependency {
-            name, specifier, ..
-        } = dependency;
+        let name = dependency.declaration.name();
+        let specifier = dependency.specifier;
         // A retained release already identifies the registry package; do
         // not derive another candidate bucket from its original declaration.
         let actual = if let Some(release) = dependency.release {

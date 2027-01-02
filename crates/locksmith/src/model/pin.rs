@@ -12,9 +12,7 @@ pub(crate) use selectors::{selector, split_override};
 
 use crate::{
     WorkspaceConfig,
-    model::manifest::{
-        NpmRange, native_strict_range, npm_range_grammar, npm_range_membership, npm_version_valid,
-    },
+    model::manifest::{NpmRange, native_strict_range, npm_range_membership, npm_version_valid},
 };
 pub(crate) use peers::{V13Peers, context_tokens, link_path_peer_id, peer_cycles, suffix_tokens};
 use suffix::trailing_group;
@@ -163,13 +161,33 @@ pub(crate) fn pinned_specifier<'a>(
 }
 
 impl crate::RunnerSemantics<'_> {
-    fn valid_range(self, range: &str) -> bool {
+    pub(super) fn valid_range(self, range: &str) -> bool {
         if let Some(syntax) = self.npm_range_syntax() {
             NpmRange::parse_with_syntax(range, syntax).is_some()
         } else if self.strict_native_semver_ranges() {
             native_strict_range(range).is_some()
         } else {
             range.parse::<node_semver::Range>().is_ok()
+        }
+    }
+
+    pub(super) fn valid_version(self, version: &str) -> bool {
+        if self.npm_range_syntax().is_some() {
+            npm_version_valid(version)
+        } else {
+            version.parse::<node_semver::Version>().is_ok()
+        }
+    }
+
+    pub(super) fn version_matches(self, range: &str, version: Option<&str>) -> bool {
+        if self.npm_range_syntax().is_some() {
+            version.and_then(|v| npm_range_membership(range, v, self)) == Some(true)
+        } else if self.strict_native_semver_ranges() {
+            native_strict_range(range)
+                .zip(version.and_then(|v| v.parse::<node_semver::Version>().ok()))
+                .is_some_and(|(range, version)| range.satisfies(&version))
+        } else {
+            matches_version(range, version)
         }
     }
 
@@ -198,15 +216,7 @@ impl WorkspaceConfig {
     }
 
     pub(crate) fn version_matches(&self, range: &str, version: Option<&str>) -> bool {
-        if npm_range_grammar(self) {
-            version.and_then(|v| npm_range_membership(range, v, self)) == Some(true)
-        } else if self.runner_semantics().strict_native_semver_ranges() {
-            native_strict_range(range)
-                .zip(version.and_then(|v| v.parse::<node_semver::Version>().ok()))
-                .is_some_and(|(range, version)| range.satisfies(&version))
-        } else {
-            matches_version(range, version)
-        }
+        self.runner_semantics().version_matches(range, version)
     }
 
     /// Registry range parsing follows the resolver's loose native grammar,
@@ -216,11 +226,7 @@ impl WorkspaceConfig {
     }
 
     pub(crate) fn valid_version(&self, version: &str) -> bool {
-        if npm_range_grammar(self) {
-            npm_version_valid(version)
-        } else {
-            version.parse::<node_semver::Version>().is_ok()
-        }
+        self.runner_semantics().valid_version(version)
     }
 
     pub(crate) fn catalog_specifier<'a>(

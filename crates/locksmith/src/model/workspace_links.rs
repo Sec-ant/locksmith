@@ -3,7 +3,7 @@ mod directory;
 pub(crate) use directory::Directory;
 
 use crate::{
-    LockfileError, Value, WorkspaceConfig,
+    LockfileError, RunnerSemantics, Value, WorkspaceConfig,
     model::error::{mismatch, missing},
     model::graph,
     model::pin,
@@ -204,13 +204,13 @@ impl<'a> PinSearch<'a> {
     }
 }
 
-fn normalized_wildcard(config: &WorkspaceConfig, selector: &str) -> bool {
-    config.runner_semantics().npm_compatible_ranges()
+fn normalized_wildcard(runner: RunnerSemantics<'_>, selector: &str) -> bool {
+    runner.npm_compatible_ranges()
         && super::manifest::NpmRange::parse(selector).is_some_and(|range| range.is_any())
 }
 
 fn local_version_matches(config: &WorkspaceConfig, selector: &str, version: Option<&str>) -> bool {
-    if matches!(selector, "" | "*") || normalized_wildcard(config, selector) {
+    if matches!(selector, "" | "*") || normalized_wildcard(config.runner_semantics(), selector) {
         return true;
     }
     if config.valid_range(selector) {
@@ -237,12 +237,12 @@ enum WorkspaceSelector<'a> {
 }
 
 impl<'a> WorkspaceSelector<'a> {
-    fn classify(config: &WorkspaceConfig, range: &'a str) -> Self {
+    fn classify(runner: RunnerSemantics<'_>, range: &'a str) -> Self {
         if matches!(range, "" | "*" | "^" | "~") {
             Self::Any
-        } else if normalized_wildcard(config, range) {
+        } else if normalized_wildcard(runner, range) {
             Self::NormalizedWildcard(range)
-        } else if pin::is_dist_tag(range) && !config.valid_range(range) {
+        } else if pin::is_dist_tag(range) && !runner.valid_range(range) {
             Self::Any
         } else {
             Self::Constraint(range)
@@ -259,12 +259,11 @@ impl<'a> WorkspaceSelector<'a> {
         }
     }
 
-    fn matches(self, config: &WorkspaceConfig, version: Option<&str>, lookup: Lookup) -> bool {
+    fn matches(self, runner: RunnerSemantics<'_>, version: Option<&str>, lookup: Lookup) -> bool {
         let frozen = lookup == Lookup::Frozen;
-        if let Some(v) = version.filter(|v| !config.valid_version(v)) {
+        if let Some(v) = version.filter(|v| !runner.valid_version(v)) {
             // pnpm #4567 added non-semver links. Frozen validation caught up
             // separately in pnpm 11.28.12 / 12.19.0.
-            let runner = config.runner_semantics();
             if !runner.nonsemver_workspace_links(frozen) {
                 return false;
             }
@@ -275,7 +274,7 @@ impl<'a> WorkspaceSelector<'a> {
             return range == v
                 || (!frozen
                     && runner.nonmatching_nonsemver_workspace_range_in_fresh_resolution()
-                    && config.valid_range(range));
+                    && runner.valid_range(range));
         }
         let version = if frozen {
             version.or(Some("0.0.0"))
@@ -283,7 +282,25 @@ impl<'a> WorkspaceSelector<'a> {
             version
         };
         self.constraint(lookup)
-            .is_none_or(|range| config.version_matches(range, version))
+            .is_none_or(|range| runner.version_matches(range, version))
+    }
+
+    fn matches_member<'m>(
+        self,
+        config: &WorkspaceConfig,
+        name: &str,
+        target: &str,
+        mut members: impl Iterator<Item = (&'m str, &'m Value)>,
+    ) -> bool {
+        members.any(|(id, member)| {
+            member["name"] == name
+                && link_directory(id, member) == target
+                && self.matches(
+                    config.runner_semantics(),
+                    member["version"].as_str(),
+                    Lookup::Frozen,
+                )
+        })
     }
 
     /// Exact versions are normalized. A partial range such as `1` still
@@ -308,20 +325,25 @@ impl<'a> WorkspaceSelector<'a> {
     }
 }
 
+/// A legacy header records the same member version as a frozen workspace link.
+pub(super) fn frozen_member_version(
+    runner: RunnerSemantics<'_>,
+    range: &str,
+    version: &str,
+) -> bool {
+    WorkspaceSelector::classify(runner, range).matches(runner, Some(version), Lookup::Frozen)
+}
+
 /// A named workspace request can refer to the member's configured publication directory.
 pub(crate) fn matches_workspace_member<'a>(
     config: &WorkspaceConfig,
     name: &str,
     range: &str,
     target: &str,
-    mut members: impl Iterator<Item = (&'a str, &'a Value)>,
+    members: impl Iterator<Item = (&'a str, &'a Value)>,
 ) -> bool {
-    let selector = WorkspaceSelector::classify(config, range);
-    members.any(|(id, member)| {
-        member["name"] == name
-            && link_directory(id, member) == target
-            && selector.matches(config, member["version"].as_str(), Lookup::Frozen)
-    })
+    WorkspaceSelector::classify(config.runner_semantics(), range)
+        .matches_member(config, name, target, members)
 }
 
 fn link_directory(id: &str, package: &Value) -> String {
@@ -353,6 +375,55 @@ pub(super) fn directory_target<'d>(
     Some((package, path))
 }
 
+// A relative declaration is anchored in its manifest or in the catalog.
+// Named workspace selectors have distinct fresh and frozen semantics.
+#[derive(Clone, Copy)]
+enum LocalRequest<'a> {
+    Path { base: &'a str, path: &'a str },
+    Named(MemberRequest<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct MemberRequest<'a> {
+    package: &'a str,
+    range: &'a str,
+    selector: WorkspaceSelector<'a>,
+}
+
+impl<'a> MemberRequest<'a> {
+    fn new(config: &WorkspaceConfig, package: &'a str, range: &'a str) -> Self {
+        Self {
+            package,
+            range,
+            selector: WorkspaceSelector::classify(config.runner_semantics(), range),
+        }
+    }
+
+    fn matches_implicit(self, config: &WorkspaceConfig, member: &Value) -> bool {
+        let version = member["version"].as_str();
+        if config.runner_semantics().npm_compatible_ranges() {
+            self.selector
+                .matches(config.runner_semantics(), version, Lookup::Frozen)
+        } else {
+            local_version_matches(config, self.range, version)
+        }
+    }
+}
+
+impl<'a> LocalRequest<'a> {
+    fn workspace(config: &WorkspaceConfig, base: &'a str, name: &'a str, request: &'a str) -> Self {
+        if request.starts_with('.') {
+            Self::Path {
+                base,
+                path: request,
+            }
+        } else {
+            let (package, range) = workspace_request(name, request);
+            Self::Named(MemberRequest::new(config, package, range))
+        }
+    }
+}
+
 /// Local pins anchor links at their importer and directory snapshots at the
 /// lockfile root. A snapshot also identifies the package behind an alias.
 struct WorkspaceTarget<'a> {
@@ -378,44 +449,45 @@ impl<'a> WorkspaceTarget<'a> {
     fn matches(
         &self,
         links: &WorkspaceLinks<'_>,
-        importer: &str,
-        name: &str,
-        request: &str,
+        request: LocalRequest<'_>,
         external_members: &BTreeSet<String>,
     ) -> bool {
-        if request.starts_with('.') {
-            self.id == graph::linked_importer(importer, request)
-                && self
-                    .package
-                    .zip(
+        match request {
+            LocalRequest::Path { base, path } => {
+                self.id == graph::linked_importer(base, path)
+                    && self
+                        .package
+                        .zip(
+                            links
+                                .manifests
+                                .get(&self.id)
+                                .and_then(|m| m["name"].as_str()),
+                        )
+                        .is_none_or(|(actual, expected)| actual == expected)
+            }
+            LocalRequest::Named(MemberRequest {
+                package, selector, ..
+            }) => {
+                self.package.is_none_or(|n| n == package)
+                    && selector.matches_member(
+                        links.config,
+                        package,
+                        &self.id,
                         links
-                            .manifests
-                            .get(&self.id)
-                            .and_then(|m| m["name"].as_str()),
+                            .by_name
+                            .get(package)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|&id| {
+                                let excluded = external_members.contains(id)
+                                    && links
+                                        .config
+                                        .runner_semantics()
+                                        .excludes_external_workspace_members();
+                                (!excluded).then(|| (id, &links.manifests[id]))
+                            }),
                     )
-                    .is_none_or(|(actual, expected)| actual == expected)
-        } else {
-            let (package, range) = workspace_request(name, request);
-            self.package.is_none_or(|n| n == package)
-                && matches_workspace_member(
-                    links.config,
-                    package,
-                    range,
-                    &self.id,
-                    links
-                        .by_name
-                        .get(package)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|&id| {
-                            let excluded = external_members.contains(id)
-                                && links
-                                    .config
-                                    .runner_semantics()
-                                    .excludes_external_workspace_members();
-                            (!excluded).then(|| (id, &links.manifests[id]))
-                        }),
-                )
+            }
         }
     }
 }
@@ -452,56 +524,57 @@ impl<'a> FrozenWorkspace<'a> {
     pub(crate) fn check_pin(
         &self,
         document: &Value,
-        importer: &str,
-        name: &str,
-        specifier: &str,
+        declaration: &WorkspaceDeclaration<'_>,
         version: &str,
-        link_base: &str,
     ) -> Result<(), LockfileError> {
-        let effective = self.links.catalog_specifier(name, specifier)?;
-
-        let mismatch = || {
-            mismatch(
-                importer,
-                "workspace",
-                format!("{name}: {version} does not satisfy {effective}"),
-            )
-        };
-        let Some(request) = effective.strip_prefix("workspace:").map(str::trim) else {
-            if let Some(path) = version.strip_prefix("link:")
-                && let Some((package, range)) =
-                    checked_implicit_range(self.links.config, name, effective)
-            {
-                let target = self.projects.resolve(link_base, path);
-                if !self.range_link_matches(&target, package, range)? {
-                    return Err(mismatch());
+        let importer = declaration.importer;
+        let name = declaration.name;
+        let fits = match declaration.policy {
+            LocalPolicy::Required(request) | LocalPolicy::InjectedWorkspace(request) => {
+                self.workspace_pin_matches(document, name, request, version, importer)
+            }
+            LocalPolicy::InjectedImplicit(member)
+            | LocalPolicy::Ordinary(Some(LocalRequest::Named(member))) => {
+                if let Some(path) = version.strip_prefix("link:")
+                    && declaration.check_implicit
+                {
+                    self.range_link_matches(&self.projects.resolve(importer, path), member)?
+                } else {
+                    true
                 }
             }
-            return Ok(());
+            LocalPolicy::Ordinary(_) => true,
         };
-        let base = self.links.declaration_base(importer, specifier);
-        if self.workspace_pin_matches(document, base, name, request, version, link_base) {
-            Ok(())
-        } else {
-            Err(mismatch())
+        if !fits {
+            return Err(mismatch(
+                importer,
+                "workspace",
+                format!(
+                    "{name}: {version} does not satisfy {}",
+                    declaration.effective
+                ),
+            ));
         }
+        Ok(())
     }
 
     fn workspace_pin_matches(
         &self,
         document: &Value,
-        importer: &str,
         name: &str,
-        request: &str,
+        request: LocalRequest<'_>,
         version: &str,
         link_base: &str,
     ) -> bool {
-        WorkspaceTarget::from_pin(document, link_base, name, version).is_some_and(|target| {
-            target.matches(&self.links, importer, name, request, self.external_members)
-        })
+        WorkspaceTarget::from_pin(document, link_base, name, version)
+            .is_some_and(|target| target.matches(&self.links, request, self.external_members))
     }
 
-    fn range_link_matches(&self, id: &str, name: &str, range: &str) -> Result<bool, LockfileError> {
+    fn range_link_matches(
+        &self,
+        id: &str,
+        request: MemberRequest<'_>,
+    ) -> Result<bool, LockfileError> {
         let modern = self.links.config.runner_semantics().native_resolver();
         if modern && self.external_members.contains(id) {
             return Ok(false);
@@ -522,8 +595,8 @@ impl<'a> FrozenWorkspace<'a> {
             };
             member
         };
-        let config = self.links.config;
-        Ok((!modern || member["name"] == name) && implicit_link_matches(config, range, member))
+        Ok((!modern || member["name"] == request.package)
+            && request.matches_implicit(self.links.config, member))
     }
 
     pub(crate) fn can_omit_empty_importer(&self, id: &str) -> bool {
@@ -542,40 +615,6 @@ fn links_workspace_packages(config: &WorkspaceConfig) -> bool {
         .parameters
         .get("linkWorkspacePackages")
         .is_some_and(|v| v == true || v == "deep")
-}
-
-/// For these links the declaration alone is never evidence of validity.
-fn checked_implicit_range<'s>(
-    config: &WorkspaceConfig,
-    name: &'s str,
-    specifier: &'s str,
-) -> Option<(&'s str, &'s str)> {
-    if !links_workspace_packages(config)
-        || !config
-            .runner_semantics()
-            .checks_implicit_workspace_link_range()
-    {
-        return None;
-    }
-    let (package, range) = config.registry_request(name, specifier);
-    config.valid_range(range).then_some((package, range))
-}
-
-/// Some runners accept unchanged opaque links without checking a member.
-/// A failed workspace lookup must never fall through to this exception.
-fn allows_unchecked_link(config: &WorkspaceConfig, name: &str, specifier: &str) -> bool {
-    !specifier.starts_with("workspace:")
-        && super::schema::catalog_name(specifier).is_none()
-        && checked_implicit_range(config, name, specifier).is_none()
-}
-
-fn implicit_link_matches(config: &WorkspaceConfig, range: &str, member: &Value) -> bool {
-    let version = member["version"].as_str();
-    if config.runner_semantics().npm_compatible_ranges() {
-        WorkspaceSelector::classify(config, range).matches(config, version, Lookup::Frozen)
-    } else {
-        local_version_matches(config, range, version)
-    }
 }
 
 fn implicit_request<'s>(
@@ -727,43 +766,184 @@ impl<'a> WorkspaceLinks<'a> {
         })
     }
 
-    pub(crate) fn implicit_optional(
-        &self,
-        id: &str,
-        name: &str,
-        specifier: &str,
-        registry: Option<&crate::RegistryMetadata>,
-    ) -> bool {
-        !injected(name, &self.manifests[id], self.config)
-            && implicit_member(self.config, name, specifier, registry, |package| {
-                self.members(package)
-            })
+    /// Interpret the final declaration once, before consulting any source.
+    pub(crate) fn classify<'s>(
+        &'s self,
+        importer: &'s str,
+        name: &'s str,
+        declared: &'s str,
+    ) -> Result<WorkspaceDeclaration<'s>, LockfileError> {
+        let effective = self.catalog_specifier(name, declared)?;
+        let catalog = super::schema::catalog_name(declared);
+        let config = self.config;
+        let base = self.declaration_base(importer, declared);
+        let injected = || injected(name, &self.manifests[importer], config);
+        let mut check_implicit = false;
+        let policy = if let Some(request) = effective.strip_prefix("workspace:") {
+            let request = LocalRequest::workspace(config, base, name, request.trim());
+            if injected() {
+                LocalPolicy::InjectedWorkspace(request)
+            } else {
+                LocalPolicy::Required(request)
+            }
+        } else {
+            let (package, range) = config.registry_request(name, effective);
+            let link = if let Some(path) = effective.strip_prefix("link:") {
+                (!path.starts_with('/')).then_some(LocalRequest::Path { base, path })
+            } else if links_workspace_packages(config)
+                && config.runner_semantics().implicit_workspace_selector(range)
+            {
+                check_implicit = config
+                    .runner_semantics()
+                    .checks_implicit_workspace_link_range()
+                    && config.valid_range(range);
+                Some(LocalRequest::Named(MemberRequest::new(
+                    config, package, range,
+                )))
+            } else {
+                None
+            };
+            match link {
+                Some(LocalRequest::Named(member)) if injected() => {
+                    LocalPolicy::InjectedImplicit(member)
+                }
+                _ => LocalPolicy::Ordinary(link),
+            }
+        };
+        Ok(WorkspaceDeclaration {
+            links: self,
+            importer,
+            name,
+            declared,
+            catalog,
+            effective,
+            check_implicit,
+            policy,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LocalPolicy<'a> {
+    Required(LocalRequest<'a>),
+    InjectedWorkspace(LocalRequest<'a>),
+    // An ordinary registry pin remains legal for an implicit request.
+    InjectedImplicit(MemberRequest<'a>),
+    Ordinary(Option<LocalRequest<'a>>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WorkspaceDeclaration<'a> {
+    links: &'a WorkspaceLinks<'a>,
+    importer: &'a str,
+    name: &'a str,
+    declared: &'a str,
+    catalog: Option<&'a str>,
+    effective: &'a str,
+    check_implicit: bool,
+    policy: LocalPolicy<'a>,
+}
+
+impl<'a> WorkspaceDeclaration<'a> {
+    pub(crate) fn name(&self) -> &'a str {
+        self.name
     }
 
-    pub(crate) fn link_evidence<'r>(
+    pub(crate) fn importer(&self) -> &'a str {
+        self.importer
+    }
+
+    pub(crate) fn declared(&self) -> &'a str {
+        self.declared
+    }
+
+    pub(crate) fn catalog(&self) -> Option<&'a str> {
+        self.catalog
+    }
+
+    pub(crate) fn effective(&self) -> &'a str {
+        self.effective
+    }
+
+    fn optional_request(&self) -> Option<MemberRequest<'a>> {
+        if !self
+            .links
+            .config
+            .supports_omitted_workspace_link(self.catalog.is_some())
+        {
+            return None;
+        }
+        match self.policy {
+            LocalPolicy::Ordinary(Some(LocalRequest::Named(request))) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// A platform-filtered install can omit an optional dependency only
+    /// with evidence for this declaration's selected release. Keep that
+    /// same evidence for any subsequent link and pin selection.
+    pub(crate) fn platform_evidence<'r>(
         &self,
-        id: &str,
         group: &str,
-        name: &str,
-        specifier: &str,
+        sources: &[&Value],
+        registry: Option<&'r crate::RegistryMetadata>,
+    ) -> Option<LinkEvidence<'r>> {
+        if group != "optionalDependencies" {
+            return Some(LinkEvidence::Unspecified);
+        }
+        let config = self.links.config;
+        let Some(targets) = config.resolution_platforms() else {
+            return Some(LinkEvidence::Unspecified);
+        };
+        let implicit = self.optional_request();
+        let evidence = implicit.map_or(LinkEvidence::Unspecified, |request| {
+            self.link_evidence(request, sources, registry)
+        });
+        if !matches!(evidence, LinkEvidence::Fresh(_))
+            && sources.iter().any(|doc| {
+                super::schema::DEPENDENCY_GROUPS.iter().any(|field| {
+                    doc["importers"][self.importer][*field]
+                        .get(self.name)
+                        .is_some()
+                })
+            })
+        {
+            return Some(evidence);
+        }
+        let omitted = if implicit.is_some_and(|request| {
+            self.links
+                .members(request.package)
+                .any(|member| evidence.accepts(config, request.range, member))
+        }) {
+            config.resolution.lock.exclude_links_from_lockfile
+        } else {
+            registry.and_then(|r| {
+                super::manifest::excluded_on_all_targets(
+                    config,
+                    r,
+                    targets,
+                    self.name,
+                    self.declared,
+                )
+            }) == Some(true)
+        };
+        (!omitted).then_some(evidence)
+    }
+
+    fn link_evidence<'r>(
+        &self,
+        request: MemberRequest<'_>,
         sources: &[&Value],
         registry: Option<&'r crate::RegistryMetadata>,
     ) -> LinkEvidence<'r> {
-        if group != "optionalDependencies" || self.config.resolution_platforms().is_none() {
+        if !self.links.by_name.contains_key(request.package) {
             return LinkEvidence::Unspecified;
         }
-        let Some((package, selector)) = implicit_request(self.config, name, specifier) else {
-            return LinkEvidence::Unspecified;
-        };
-        if !self.by_name.contains_key(package) || injected(name, &self.manifests[id], self.config) {
-            return LinkEvidence::Unspecified;
-        }
+        let config = self.links.config;
+        let (name, id, specifier, range) =
+            (self.name, self.importer, self.declared, self.effective);
         // A stale declaration is not evidence against a later, matching
         // link or a newly selected release. Retain accepted registry pins.
-        let range = self
-            .config
-            .catalog_specifier(name, specifier)
-            .expect("resolved implicit request");
         let mut retained = false;
         for doc in sources {
             for field in super::schema::DEPENDENCY_GROUPS {
@@ -774,7 +954,7 @@ impl<'a> WorkspaceLinks<'a> {
                     continue;
                 };
                 let recorded = pin["specifier"].as_str().filter(|_| {
-                    super::schema::catalog_name(specifier)
+                    self.catalog
                         .is_none_or(|slot| doc["catalogs"][slot][name]["specifier"] == range)
                 });
                 if version.starts_with("link:") {
@@ -783,12 +963,7 @@ impl<'a> WorkspaceLinks<'a> {
                     }
                 } else {
                     retained |= pin::retains_declared_release(
-                        name,
-                        specifier,
-                        range,
-                        version,
-                        recorded,
-                        self.config,
+                        name, specifier, range, version, recorded, config,
                     );
                 }
             }
@@ -796,7 +971,7 @@ impl<'a> WorkspaceLinks<'a> {
         if retained {
             LinkEvidence::Unspecified
         } else {
-            LinkEvidence::publication(self.config, package, selector, registry)
+            LinkEvidence::publication(config, request.package, request.range, registry)
         }
     }
 
@@ -807,242 +982,217 @@ impl<'a> WorkspaceLinks<'a> {
     pub(crate) fn accepts_local_pin(
         &self,
         recorded: &RecordedImporter<'_>,
-        name: &str,
-        specifier: &str,
         dep: &Value,
         selected: Option<&str>,
     ) -> Option<bool> {
-        let doc = recorded.document;
-        let importer = recorded.id;
         let reference = pin::ImporterReference::from_record(dep)?;
         let link = reference.link_path();
         if let (Some(_), Some(selected)) = (link, selected) {
             return Some(same_link_pin(selected, reference.as_str()));
         }
-        let fallback = || {
-            link.map(|_| {
-                dep["specifier"] == specifier && allows_unchecked_link(self.config, name, specifier)
-            })
+        let (links, name) = (self.links, self.name);
+        let injected_target = || {
+            if !self.matches_declaration(recorded.document, dep)
+                || link.is_some_and(|path| {
+                    path.starts_with('/') || !recorded.witnesses_injection(name, links.config)
+                })
+            {
+                return None;
+            }
+            WorkspaceTarget::from_pin(recorded.document, recorded.id, name, reference.as_str())
         };
-        let effective = self.config.catalog_specifier(name, specifier)?;
-        let workspace = effective.strip_prefix("workspace:").map(str::trim);
-        if link.is_none()
-            && workspace.is_none()
-            && pin::file_pin(name, reference.as_str()).is_none()
-        {
-            return None;
+        match self.policy {
+            LocalPolicy::Required(_) => Some(false),
+            LocalPolicy::Ordinary(_) => link.map(|_| {
+                self.catalog.is_none() && !self.check_implicit && dep["specifier"] == self.declared
+            }),
+            LocalPolicy::InjectedWorkspace(request) => Some(
+                injected_target()
+                    .is_some_and(|target| target.matches(links, request, &BTreeSet::new())),
+            ),
+            LocalPolicy::InjectedImplicit(request) => {
+                let package = request.package;
+                if link.is_none() && pin::file_pin(name, reference.as_str()).is_none() {
+                    return None;
+                }
+                Some(injected_target().is_some_and(|target| {
+                    target.package.is_none_or(|p| p == package)
+                        && links.by_name.get(package).into_iter().flatten().any(|&id| {
+                            let member = &links.manifests[id];
+                            link_directory(id, member) == target.id
+                                && request.matches_implicit(links.config, member)
+                        })
+                }))
+            }
         }
-        if !injected(name, &self.manifests[importer], self.config) {
-            return workspace.map(|_| false).or_else(fallback);
-        }
-        let (package, range) = self.config.registry_request(name, effective);
-        if workspace.is_none()
-            && (!links_workspace_packages(self.config)
-                || !self
-                    .config
-                    .runner_semantics()
-                    .implicit_workspace_selector(range))
-        {
-            return fallback();
-        }
-        if dep["specifier"] != specifier
-            || link.is_some_and(|path| {
-                path.starts_with('/') || !recorded.witnesses_injection(name, self.config)
-            })
-            || super::schema::catalog_name(specifier)
-                .and_then(|slot| doc["catalogs"][slot].get(name))
-                .is_some_and(|entry| entry["specifier"] != effective)
-        {
-            return Some(false);
-        }
-        let Some(target) = WorkspaceTarget::from_pin(doc, importer, name, reference.as_str())
-        else {
-            return Some(false);
-        };
-        if let Some(request) = workspace {
-            let base = self.declaration_base(importer, specifier);
-            return Some(target.matches(self, base, name, request, &BTreeSet::new()));
-        }
-        Some(
-            target.package.is_none_or(|p| p == package)
-                && self.by_name.get(package).into_iter().flatten().any(|&id| {
-                    let member = &self.manifests[id];
-                    link_directory(id, member) == target.id
-                        && implicit_link_matches(self.config, range, member)
-                }),
-        )
+    }
+
+    fn matches_declaration(&self, doc: &Value, dep: &Value) -> bool {
+        dep["specifier"] == self.declared
+            && self
+                .catalog
+                .and_then(|slot| doc["catalogs"][slot].get(self.name))
+                .is_none_or(|entry| entry["specifier"] == self.effective)
     }
 
     pub(crate) fn resolve<'d>(
         &self,
-        name: &str,
-        specifier: &str,
-        importer: &str,
         group: &str,
         evidence: LinkEvidence<'_>,
         sources: impl IntoIterator<Item = &'d Value>,
     ) -> Result<PinSearch<'a>, LockfileError> {
-        let declared = specifier;
-        let specifier = self.catalog_specifier(name, specifier)?;
-        let workspace = specifier.strip_prefix("workspace:").map(str::trim);
-        let explicit_link = specifier.strip_prefix("link:");
-        if workspace.is_none() && explicit_link.is_none() && !links_workspace_packages(self.config)
-        {
-            return Ok(PinSearch::Ordinary(None));
+        let lookup = |request| self.lookup(request, group, evidence, sources);
+        match self.policy {
+            LocalPolicy::InjectedWorkspace(_) => Ok(PinSearch::InjectedWorkspace),
+            LocalPolicy::InjectedImplicit(_) | LocalPolicy::Ordinary(None) => {
+                Ok(PinSearch::Ordinary(None))
+            }
+            LocalPolicy::Required(request) => lookup(request).map(PinSearch::RequiredLink),
+            LocalPolicy::Ordinary(Some(request)) => lookup(request).map(PinSearch::Ordinary),
         }
-        if injected(name, &self.manifests[importer], self.config) && explicit_link.is_none() {
-            return Ok(if workspace.is_some() {
-                PinSearch::InjectedWorkspace
-            } else {
-                PinSearch::Ordinary(None)
-            });
-        }
-        let search = if workspace.is_some() {
-            PinSearch::RequiredLink
-        } else {
-            PinSearch::Ordinary
-        };
-        let relative = explicit_link
-            .filter(|p| !p.starts_with('/'))
-            .or_else(|| workspace.filter(|r| r.starts_with('.')));
-        let (target, package) = if let Some(path) = relative {
-            // A path names the directory directly, even for non-members.
-            let target = graph::linked_importer(self.declaration_base(importer, declared), path);
-            let package = self.manifests.get(&target);
-            (target, package)
-        } else {
-            let (package, range) = if let Some(request) = workspace {
-                workspace_request(name, request)
-            } else {
-                let (name, range) = self.config.registry_request(name, specifier);
-                if !self
-                    .config
-                    .runner_semantics()
-                    .implicit_workspace_selector(range)
-                {
-                    return Ok(PinSearch::Ordinary(None));
-                }
-                (name, range)
-            };
-            let Some(ids) = self.by_name.get(package) else {
-                return Ok(search(None));
-            };
-            let selector = WorkspaceSelector::classify(self.config, range);
-            // Only a recorded directory can disambiguate an existing selection.
-            // Consult the same ordered inputs as registry pins before ranking
-            // any new candidates. A tag witnesses just that directory.
-            for doc in sources {
-                let Some(dep) = graph::prior_importer_pin(&doc["importers"][importer], group, name)
-                else {
-                    continue;
-                };
-                if dep["specifier"] != declared
-                    || super::schema::catalog_name(declared)
-                        .and_then(|slot| doc["catalogs"][slot].get(name))
-                        .is_some_and(|entry| entry["specifier"] != specifier)
-                {
-                    continue;
-                }
-                let Some(pin) = pin::ImporterReference::from_record(dep) else {
-                    continue;
-                };
-                let Some(path) = pin.link_path().filter(|path| !path.starts_with('/')) else {
-                    continue;
-                };
-                let target = graph::linked_importer(importer, path);
-                for &id in ids {
-                    let member = &self.manifests[id];
-                    if link_directory(id, member) == target
-                        && if workspace.is_some() {
-                            selector.matches(
-                                self.config,
-                                member["version"].as_str(),
-                                Lookup::Frozen,
-                            )
-                        } else {
-                            implicit_link_matches(self.config, range, member)
-                        }
-                    {
-                        return Ok(search(Some((pin.as_str().to_owned(), Some(member)))));
-                    }
-                }
-            }
-            if workspace.is_none()
-                && !matches!(evidence, LinkEvidence::Fresh(Some(_)))
-                && !self.config.valid_range(range)
-            {
-                return Ok(PinSearch::Ordinary(None));
-            }
-            // With npm-compatible native ranges, an ordinary range uses
-            // the same local picker. Optional links still need their evidence.
-            let local_picker = workspace.is_some()
-                || (matches!(evidence, LinkEvidence::Unspecified)
-                    && self.config.runner_semantics().npm_compatible_ranges());
-            let accepts = |member: &Value| {
-                if local_picker {
-                    selector.matches(self.config, member["version"].as_str(), Lookup::Fresh)
-                } else {
-                    evidence.accepts(self.config, range, member)
-                }
-            };
-            let mut matching = ids
-                .iter()
-                .copied()
-                .filter(|&id| accepts(&self.manifests[id]));
-            let Some(mut target) = matching.next() else {
-                return Ok(search(None));
-            };
-            // pnpm selects a version before checking duplicate directories.
-            let version = |id: &str| self.manifests[id]["version"].as_str().unwrap_or("0.0.0");
-            let exact = selector.preferred_spelling(self.config);
-            let rank = |v: &str| {
-                (
-                    exact.as_deref() == Some(v),
-                    crate::DependencyVersion::parse(v, self.config.runner_semantics()),
-                )
-            };
-            let mut duplicates = Vec::new();
-            for id in matching {
-                let (next, best) = (version(id), version(target));
-                if next == best {
-                    duplicates.push(id);
-                    continue;
-                }
-                let (candidate, current) = (rank(next), rank(best));
-                // Equal semvers retain the first spelling in pnpm's sorted
-                // version map. Only non-semver ties use JavaScript string order.
-                let better = if candidate != current {
-                    candidate > current
-                } else if candidate.1.is_some() {
-                    next < best
-                } else {
-                    next.encode_utf16().cmp(best.encode_utf16()).is_gt()
-                };
-                if better {
-                    target = id;
-                    duplicates.clear();
-                }
-            }
-            if !duplicates.is_empty() {
-                return Err(missing(
+    }
+
+    fn lookup<'d>(
+        &self,
+        request: LocalRequest<'a>,
+        group: &str,
+        evidence: LinkEvidence<'_>,
+        sources: impl IntoIterator<Item = &'d Value>,
+    ) -> Result<Option<LocalLink<'a>>, LockfileError> {
+        let (links, importer, name) = (self.links, self.importer, self.name);
+        let relative = |target: &str, package| {
+            let path = super::schema::relative_path(importer, target).ok_or_else(|| {
+                missing(
                     &["importers", importer, name],
-                    format!(
-                        "workspace package {package}@{} is ambiguous: {target}, {}",
-                        version(target),
-                        duplicates.join(", ")
-                    ),
-                ));
-            }
-            let member = &self.manifests[target];
-            (link_directory(target, member), Some(member))
+                    "cannot compute a workspace-relative link from an external importer without the root directory name",
+                )
+            })?;
+            Ok(Some((format!("link:{path}"), package)))
         };
-        let path = super::schema::relative_path(importer, &target).ok_or_else(|| {
-            missing(
-                &["importers", importer, name],
-                "cannot compute a workspace-relative link from an external importer without the root directory name",
+        let member_request = match request {
+            LocalRequest::Path { base, path } => {
+                // A path names the directory directly, even for non-members.
+                let target = graph::linked_importer(base, path);
+                return relative(&target, links.manifests.get(&target));
+            }
+            LocalRequest::Named(member_request) => member_request,
+        };
+        let workspace = matches!(self.policy, LocalPolicy::Required(_));
+        let MemberRequest {
+            package,
+            range,
+            selector,
+        } = member_request;
+        let Some(ids) = links.by_name.get(package) else {
+            return Ok(None);
+        };
+        // Only a recorded directory can disambiguate an existing selection.
+        // Consult the same ordered inputs as registry pins before ranking
+        // any new candidates. A tag witnesses just that directory.
+        for doc in sources {
+            let Some(dep) = graph::prior_importer_pin(&doc["importers"][importer], group, name)
+            else {
+                continue;
+            };
+            if !self.matches_declaration(doc, dep) {
+                continue;
+            }
+            let Some(pin) = pin::ImporterReference::from_record(dep) else {
+                continue;
+            };
+            let Some(path) = pin.link_path().filter(|path| !path.starts_with('/')) else {
+                continue;
+            };
+            let target = graph::linked_importer(importer, path);
+            for &id in ids {
+                let member = &links.manifests[id];
+                if link_directory(id, member) == target
+                    && if workspace {
+                        selector.matches(
+                            links.config.runner_semantics(),
+                            member["version"].as_str(),
+                            Lookup::Frozen,
+                        )
+                    } else {
+                        member_request.matches_implicit(links.config, member)
+                    }
+                {
+                    return Ok(Some((pin.as_str().to_owned(), Some(member))));
+                }
+            }
+        }
+        if !workspace
+            && !matches!(evidence, LinkEvidence::Fresh(Some(_)))
+            && !links.config.valid_range(range)
+        {
+            return Ok(None);
+        }
+        // With npm-compatible native ranges, an ordinary range uses
+        // the same local picker. Optional links still need their evidence.
+        let local_picker = workspace
+            || (matches!(evidence, LinkEvidence::Unspecified)
+                && links.config.runner_semantics().npm_compatible_ranges());
+        let accepts = |member: &Value| {
+            if local_picker {
+                selector.matches(
+                    links.config.runner_semantics(),
+                    member["version"].as_str(),
+                    Lookup::Fresh,
+                )
+            } else {
+                evidence.accepts(links.config, range, member)
+            }
+        };
+        let mut matching = ids
+            .iter()
+            .copied()
+            .filter(|&id| accepts(&links.manifests[id]));
+        let Some(mut target) = matching.next() else {
+            return Ok(None);
+        };
+        // pnpm selects a version before checking duplicate directories.
+        let version = |id: &str| links.manifests[id]["version"].as_str().unwrap_or("0.0.0");
+        let exact = selector.preferred_spelling(links.config);
+        let rank = |v: &str| {
+            (
+                exact.as_deref() == Some(v),
+                crate::DependencyVersion::parse(v, links.config.runner_semantics()),
             )
-        })?;
-        Ok(search(Some((format!("link:{path}"), package))))
+        };
+        let mut duplicates = Vec::new();
+        for id in matching {
+            let (next, best) = (version(id), version(target));
+            if next == best {
+                duplicates.push(id);
+                continue;
+            }
+            let (candidate, current) = (rank(next), rank(best));
+            // Equal semvers retain the first spelling in pnpm's sorted
+            // version map. Only non-semver ties use JavaScript string order.
+            let better = if candidate != current {
+                candidate > current
+            } else if candidate.1.is_some() {
+                next < best
+            } else {
+                next.encode_utf16().cmp(best.encode_utf16()).is_gt()
+            };
+            if better {
+                target = id;
+                duplicates.clear();
+            }
+        }
+        if !duplicates.is_empty() {
+            return Err(missing(
+                &["importers", importer, name],
+                format!(
+                    "workspace package {package}@{} is ambiguous: {target}, {}",
+                    version(target),
+                    duplicates.join(", ")
+                ),
+            ));
+        }
+        let member = &links.manifests[target];
+        relative(&link_directory(target, member), Some(member))
     }
 }
 
@@ -1050,6 +1200,53 @@ impl<'a> WorkspaceLinks<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_registry_pin_is_a_fallback_only_for_implicit_injection() {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"linkWorkspacePackages":true}),
+            &"12.31.0".parse().unwrap(),
+        )
+        .unwrap();
+        let manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependenciesMeta":{"lib":{"injected":true}}}),
+        )]);
+        let links = WorkspaceLinks::new(&manifests, &config);
+        let source = RecordedImporter::new(&Value::Null, ".");
+        for (spec, expected) in [("^1", None), ("workspace:^1", Some(false))] {
+            let request = links.classify(".", "lib", spec).unwrap();
+            let dep = json!({"specifier":spec, "version":"1.0.0"});
+            assert_eq!(request.accepts_local_pin(&source, &dep, None), expected);
+        }
+    }
+
+    #[test]
+    fn optional_link_omission_depends_on_the_runner_and_the_declaration() {
+        let manifests = BTreeMap::from([(".".into(), json!({}))]);
+        let raw = json!({"linkWorkspacePackages":true,"catalog":{"lib":"^1"}});
+        for (version, direct, catalog) in [
+            ("12.5.0", false, false),
+            ("12.6.0", true, false),
+            ("12.18.0", true, true),
+        ] {
+            let config =
+                WorkspaceConfig::from_pnpm_version(&raw, &version.parse().unwrap()).unwrap();
+            let links = WorkspaceLinks::new(&manifests, &config);
+            for (spec, expected) in [
+                ("^1", direct),
+                ("catalog:", catalog),
+                ("workspace:^1", false),
+            ] {
+                let request = links.classify(".", "lib", spec).unwrap();
+                assert_eq!(
+                    request.optional_request().is_some(),
+                    expected,
+                    "{version} {spec}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn implicit_links_compare_local_and_registry_releases_in_the_same_domain() {
@@ -1087,7 +1284,11 @@ mod tests {
                 } else {
                     Lookup::Fresh
                 };
-                WorkspaceSelector::classify(&config, selector).matches(&config, version, lookup)
+                WorkspaceSelector::classify(config.runner_semantics(), selector).matches(
+                    config.runner_semantics(),
+                    version,
+                    lookup,
+                )
             };
             for selector in ["1", "*", "^", "~", "next"] {
                 assert_eq!(accepts(selector, Some("1"), false), fresh, "{runner}");
@@ -1128,14 +1329,9 @@ mod tests {
             ] {
                 assert_eq!(
                     links
-                        .resolve(
-                            "leaf",
-                            specifier,
-                            ".",
-                            "dependencies",
-                            LinkEvidence::Unspecified,
-                            []
-                        )
+                        .classify(".", "leaf", specifier)
+                        .unwrap()
+                        .resolve("dependencies", LinkEvidence::Unspecified, [])
                         .unwrap()
                         .into_link()
                         .map(|(pin, _)| pin),

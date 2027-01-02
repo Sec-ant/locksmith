@@ -240,6 +240,30 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
         .then_some(version)
     }
 
+    /// JavaScript writers can store the member release for a qualified
+    /// directory. An unpinned reader accepts either writer's encoding.
+    fn legacy_member_release(self, entry: &Value) -> bool {
+        if self.runner.native_resolver() {
+            return false;
+        }
+        let Some(version) = entry["version"].as_str() else {
+            return false;
+        };
+        if let Some(request) = self.effective.strip_prefix("workspace:") {
+            let request = request.trim();
+            let range = if request.starts_with('.') {
+                "*"
+            } else {
+                pin::workspace_request("", request).1
+            };
+            return !version.starts_with("file:")
+                && !version.starts_with("link:")
+                && super::workspace_links::frozen_member_version(self.runner, range, version);
+        }
+        crate::DependencyVersion::parse(version, self.runner).is_some()
+            && self.version_fits(version, true)
+    }
+
     pub(crate) fn link_entry_fits(self, entry: &Value) -> bool {
         (entry["specifier"] == self.declared && entry["version"] == self.declared)
             || (!self.runner.checks_catalog_link() && self.entry_version(entry).is_some())
@@ -313,7 +337,10 @@ impl<'d> LocalConsumer<'d> {
 
     pub(crate) fn fits(self, spec: CatalogSpecifier<'_, '_>, entry: &Value) -> bool {
         match self.qualified_file {
-            Some(version) => entry["specifier"] == spec.declared() && entry["version"] == version,
+            Some(version) => {
+                entry["specifier"] == spec.declared()
+                    && (entry["version"] == version || spec.legacy_member_release(entry))
+            }
             None => spec.link_entry_fits(entry),
         }
     }
@@ -817,6 +844,36 @@ mod tests {
                 Some(true)
             );
             doc["snapshots"].as_object_mut().unwrap().remove(&selected);
+        }
+    }
+
+    #[test]
+    fn a_qualified_directory_only_accepts_compatible_legacy_releases() {
+        let local = LocalConsumer {
+            base: ".",
+            path: "lib",
+            qualified_file: Some("file:lib"),
+        };
+        let relative = "workspace:../lib";
+        let spec = CatalogSpecifier::configured(relative, None);
+        assert!(!local.fits(spec, &json!({"specifier":relative})));
+        assert!(local.fits(spec, &json!({"specifier":relative,"version":"1.0.0"})));
+        for (range, version, fits) in [
+            ("1", "1", true),
+            ("2", "1", false),
+            ("*", "file:other", false),
+        ] {
+            let spec = format!("workspace:lib@{range}");
+            let interpreted = CatalogSpecifier::configured(&spec, None);
+            let entry = json!({"specifier":spec,"version":version});
+            assert_eq!(local.fits(interpreted, &entry), fits);
+        }
+        for spec in ["workspace:lib@^1", "npm:lib@^1"] {
+            let interpreted = CatalogSpecifier::configured(spec, None);
+            for (header, fits) in [("1.0.0", true), ("2.0.0", false), ("file:other", false)] {
+                let entry = json!({"specifier":spec,"version":header});
+                assert_eq!(local.fits(interpreted, &entry), fits);
+            }
         }
     }
 

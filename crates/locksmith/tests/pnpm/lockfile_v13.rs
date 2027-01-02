@@ -1,12 +1,13 @@
 //! Compare a v13 merge with a fresh resolution, then install the merged
 //! bytes in a new workspace so a stale node_modules cannot mask bad pins.
 use super::{
+    frozen,
     generated_installs::{native_install, with_registry},
-    pnpm_version,
+    offline, pnpm_version, read_lock,
 };
 use locksmith::{FormatOptions, Lockfile, ValidateOptions, merge};
 use serde_json::{Value, json};
-use std::{env, fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 #[test]
 #[ignore = "requires PNPM_BIN and tar"]
@@ -104,38 +105,6 @@ fn merge_v13_and_install_two_distinct_peer_providers() {
 fn manifest(dir: &Path, data: Value) {
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("package.json"), data.to_string()).unwrap();
-}
-
-fn offline(dir: &Path, args: &[&str]) {
-    super::assert_success(
-        Command::new(env::var_os("PNPM_BIN").unwrap())
-            .current_dir(dir)
-            .env("CI", "true")
-            .env("NO_UPDATE_NOTIFIER", "1")
-            .args(args)
-            .args(["--offline", "--ignore-scripts", "--store-dir"])
-            .arg(dir.parent().unwrap().join("store"))
-            .output()
-            .unwrap(),
-    );
-}
-
-fn read_lock(dir: &Path) -> Lockfile {
-    Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap()
-}
-
-fn frozen(dir: &Path, lock: &Lockfile) -> Lockfile {
-    let text = lock
-        .to_yaml(FormatOptions {
-            canonical: true,
-            ..Default::default()
-        })
-        .unwrap();
-    let path = dir.join("pnpm-lock.yaml");
-    fs::write(&path, &text).unwrap();
-    offline(dir, &["install", "--frozen-lockfile"]);
-    assert_eq!(fs::read_to_string(path).unwrap(), text);
-    Lockfile::parse(&text).unwrap()
 }
 
 fn assert_installed_base(host: &Path, chain: &[&str], major: u8) {

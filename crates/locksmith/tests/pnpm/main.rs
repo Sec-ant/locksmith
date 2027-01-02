@@ -1,6 +1,6 @@
 //! Real package-manager differential tests (network and Git required).
 //! `PNPM_BIN=/absolute/path/to/pnpm cargo test --test pnpm -- --ignored --nocapture`
-use locksmith::WorkspaceConfig;
+use locksmith::{FormatOptions, Lockfile, WorkspaceConfig};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -21,10 +21,44 @@ mod lockfile_v13;
 mod override_installs;
 mod peer_alias_installs;
 mod peer_upgrades;
+#[path = "../support/record_recovery.rs"]
+mod record_recovery;
 mod scoped_installs;
 mod stable_selection;
 mod workspace_installs;
 mod workspace_peer_installs;
+
+fn offline(dir: &Path, args: &[&str]) {
+    assert_success(
+        Command::new(env::var_os("PNPM_BIN").unwrap())
+            .current_dir(dir)
+            .env("CI", "true")
+            .env("NO_UPDATE_NOTIFIER", "1")
+            .args(args)
+            .args(["--offline", "--ignore-scripts", "--store-dir"])
+            .arg(dir.parent().unwrap().join("store"))
+            .output()
+            .unwrap(),
+    );
+}
+
+fn read_lock(dir: &Path) -> Lockfile {
+    Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap()
+}
+
+fn frozen(dir: &Path, lock: &Lockfile) -> Lockfile {
+    let text = lock
+        .to_yaml(FormatOptions {
+            canonical: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let path = dir.join("pnpm-lock.yaml");
+    fs::write(&path, &text).unwrap();
+    offline(dir, &["install", "--frozen-lockfile"]);
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+    Lockfile::parse(&text).unwrap()
+}
 
 fn check_frozen(directory: &Path, store: &Path) -> Output {
     Command::new("sh")

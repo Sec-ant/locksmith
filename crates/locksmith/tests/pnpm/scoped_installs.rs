@@ -1,7 +1,7 @@
 //! Differential merge, repair and convergence of independent workspace edits.
 use super::{
     cfg,
-    generated_installs::{native_install, with_registry},
+    generated_installs::{native_install, recover_native, with_registry, write_workspace},
     override_tie_break,
 };
 use locksmith::{
@@ -18,25 +18,14 @@ use scopes::{Scope, ScopedGraph};
 
 /// pnpm 9 reads workspace overrides from the root manifest and peer settings from .npmrc.
 fn prepare(dir: &Path, graph: &ScopedGraph, scopes: &[Scope], registry: &str) {
-    fs::create_dir_all(dir).unwrap();
     let mut config = graph.configuration();
     config["packages"] = json!(["apps/*"]);
     config["registry"] = registry.into();
     config["minimumReleaseAge"] = 0.into();
     config["hoist"] = false.into();
-    for (name, mut manifest) in graph.manifests(scopes) {
-        let path = dir.join(&name);
-        fs::create_dir_all(&path).unwrap();
-        if name == "." {
-            manifest["pnpm"]["overrides"] = config["overrides"].clone();
-        }
-        fs::write(path.join("package.json"), manifest.to_string()).unwrap();
-    }
-    fs::write(
-        dir.join("pnpm-workspace.yaml"),
-        serde_saphyr::to_string(&config).unwrap(),
-    )
-    .unwrap();
+    let mut manifests = graph.manifests(scopes);
+    manifests.get_mut(".").unwrap()["pnpm"]["overrides"] = config["overrides"].clone();
+    write_workspace(dir, &manifests, &config);
     if super::pnpm_version().major() == 9 {
         let auto_install = graph.auto_install;
         let npmrc = format!(
@@ -172,6 +161,8 @@ impl Workspace<'_> {
         self.graph
             .assert_declaration_groups(native.project().unwrap(), &checks);
         scopes::assert_observations(native.project().unwrap(), checks.clone());
+        let recovered = recover_native(&native, &manifests, &cfg(&self.graph.configuration()));
+        self.verify("recovered", &recovered, layout, &native, &checks);
         (native, checks)
     }
 

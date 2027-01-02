@@ -16,10 +16,10 @@ pub(crate) fn npm_range_grammar(config: &WorkspaceConfig) -> bool {
 pub(crate) fn npm_range_membership(
     range: &str,
     version: &str,
-    config: &WorkspaceConfig,
+    runner: crate::RunnerSemantics<'_>,
 ) -> Option<bool> {
     Some(
-        NpmRange::parse_with_syntax(range, config.runner_semantics().npm_range_syntax()?)?
+        NpmRange::parse_with_syntax(range, runner.npm_range_syntax()?)?
             .satisfies(&parse_npm_version(version)?),
     )
 }

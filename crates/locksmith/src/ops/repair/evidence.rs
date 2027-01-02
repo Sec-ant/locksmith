@@ -59,7 +59,7 @@ pub(super) struct Evidence<'a> {
     // A pin is meaningful in its source graph. Remember only the identities
     // that are still missing from the destination. The graph walk verifies
     // the package before recovering the corresponding snapshot and bindings.
-    roots: HashMap<String, HashMap<String, pin::SnapshotKey<String>>>,
+    instances: HashMap<String, HashMap<String, pin::SnapshotKey<String>>>,
     directories: resolve::directories::Inputs<'a>,
     rules: OnceCell<manifest::Overrides<'a>>,
     snapshot_releases: OnceCell<Vec<(&'a Value, HashSet<&'a str>)>>,
@@ -74,7 +74,7 @@ impl<'a> Evidence<'a> {
         Self {
             lock,
             context,
-            roots: HashMap::new(),
+            instances: HashMap::new(),
             directories,
             rules: OnceCell::new(),
             snapshot_releases: OnceCell::new(),
@@ -95,26 +95,15 @@ impl<'a> Evidence<'a> {
         }
     }
 
-    pub(super) fn resolved<'r>(
-        &self,
-        doc: &Value,
-        cache: &'r mut Option<Lockfile>,
-    ) -> Result<&'r Value, LockfileError> {
-        Ok(self
-            .resolved_lock(doc, cache)?
-            .project()
-            .expect("resolved project"))
-    }
-
     pub(super) fn can_resolve(&self) -> bool {
         !self.context.parents.iter().skip(2).any(Option::is_some)
     }
 
-    pub(super) fn resolved_lock<'r>(
+    pub(super) fn resolved<'r>(
         &self,
         doc: &Value,
-        cache: &'r mut Option<Lockfile>,
-    ) -> Result<&'r Lockfile, LockfileError> {
+        cache: &'r mut Option<resolve::ResolvedProject>,
+    ) -> Result<&'r resolve::ResolvedProject, LockfileError> {
         if !self.can_resolve() {
             return Err(missing(
                 &["parents"],
@@ -152,32 +141,27 @@ impl<'a> Evidence<'a> {
 
     pub(super) fn select_root(
         &mut self,
-        source: &Value,
         name: &str,
-        reference: &str,
+        selected: resolve::PinResolution<&str>,
     ) -> Result<(), LockfileError> {
-        let Some(locator) = pin::SnapshotLocator::from_raw(reference) else {
+        let resolve::PinResolution::Snapshot { key, reference } = selected else {
             return Ok(());
         };
+        let locator = pin::SnapshotLocator::from_raw(reference).expect("snapshot reference");
         let mut scratch = String::new();
-        let Some((key, _)) = schema::resolve_snapshot_record(
-            name,
-            locator,
-            graph::section(source, "snapshots"),
-            &mut scratch,
-        ) else {
-            return Err(missing(
-                &["snapshots", &scratch],
-                "missing resolved snapshot",
-            ));
-        };
         let current = self.lock.project().expect("parsed project");
-        if let Some((existing, _)) = schema::resolve_snapshot_record(
+        let existing = schema::resolve_snapshot_record(
             name,
             locator,
             graph::section(current, "snapshots"),
             &mut scratch,
-        ) {
+        )
+        .map(|(key, _)| key)
+        .or_else(|| {
+            self.selected_instance(name, reference)
+                .map(|key| pin::SnapshotKey::from_record(key.as_str()))
+        });
+        if let Some(existing) = existing {
             if existing != key {
                 return Err(missing(
                     &["snapshots", &scratch],
@@ -185,7 +169,7 @@ impl<'a> Evidence<'a> {
                 ));
             }
         } else {
-            self.roots
+            self.instances
                 .entry(name.to_owned())
                 .or_default()
                 .insert(reference.to_owned(), key.to_owned());
@@ -193,12 +177,12 @@ impl<'a> Evidence<'a> {
         Ok(())
     }
 
-    pub(super) fn selected_root(
+    pub(super) fn selected_instance(
         &self,
         name: &str,
         reference: &str,
     ) -> Option<&pin::SnapshotKey<String>> {
-        self.roots.get(name)?.get(reference)
+        self.instances.get(name)?.get(reference)
     }
 
     // A selection view never installs records in the result. Unreachable
@@ -242,7 +226,13 @@ impl<'a> Evidence<'a> {
         self.supply(view, "packages", pin::package_key(key))?;
         self.supply(view, "snapshots", key)?;
         if view["snapshots"].get(key).is_some() {
-            self.select_root(view, name, reference)?;
+            self.select_root(
+                name,
+                resolve::PinResolution::Snapshot {
+                    key: pin::SnapshotKey::from_record(key),
+                    reference,
+                },
+            )?;
         }
         Ok(())
     }
@@ -442,10 +432,22 @@ mod tests {
     }
 
     #[test]
+    fn existing_instances_precede_package_evidence_for_missing_aliases() {
+        let full = "lib@file:lib";
+        let named = "alias@lib@file:lib";
+        let mut doc = json!({"packages":{full:{}}, "snapshots":{}});
+        let locator = pin::SnapshotLocator::from_raw(full).unwrap();
+        let resolve = |doc: &Value| graph::repair_snapshot_key("alias", locator, doc);
+        assert_eq!(resolve(&doc).as_str(), full);
+        doc["snapshots"][named] = json!({});
+        assert_eq!(resolve(&doc).as_str(), named);
+    }
+
+    #[test]
     fn a_recovered_root_must_keep_its_snapshot_spelling() {
         let full = "lib@file:lib";
         let named = "alias@lib@file:lib";
-        let mut doc = json!({"lockfileVersion":"9.0","importers":{".":{}},
+        let doc = json!({"lockfileVersion":"9.0","importers":{".":{}},
             "snapshots":{named:{}, full:{}}});
         let lock = Lockfile::parse(&doc.to_string()).unwrap();
         let context = ParentSlots {
@@ -457,12 +459,25 @@ mod tests {
             no_orphans: false,
         };
         let mut evidence = Evidence::new(&lock, &context, Default::default());
-        evidence.select_root(&doc, "alias", full).unwrap();
-        doc["snapshots"].as_object_mut().unwrap().remove(named);
+        let selected = |key| resolve::PinResolution::Snapshot {
+            key: pin::SnapshotKey::from_record(key),
+            reference: full,
+        };
+        evidence.select_root("alias", selected(named)).unwrap();
         // The donor's full reference would silently resolve to the named record.
-        assert!(evidence.select_root(&doc, "alias", full).is_err());
-        doc["snapshots"].as_object_mut().unwrap().remove(full);
-        assert!(evidence.select_root(&doc, "alias", full).is_err());
-        assert!(evidence.selected_root("alias", full).is_none());
+        assert!(evidence.select_root("alias", selected(full)).is_err());
+        assert!(evidence.selected_instance("alias", full).is_none());
+
+        // Before either snapshot is installed, the first witnessed spelling
+        // must be stable under duplicate and conflicting selections.
+        let empty = Lockfile::parse("lockfileVersion: '9.0'\nimporters: {.: {}}\n").unwrap();
+        let mut evidence = Evidence::new(&empty, &context, Default::default());
+        evidence.select_root("alias", selected(full)).unwrap();
+        evidence.select_root("alias", selected(full)).unwrap();
+        assert!(evidence.select_root("alias", selected(named)).is_err());
+        assert_eq!(
+            evidence.selected_instance("alias", full).unwrap().as_str(),
+            full
+        );
     }
 }

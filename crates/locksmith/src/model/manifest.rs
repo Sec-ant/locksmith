@@ -217,39 +217,6 @@ pub(crate) fn declarations<'a>(
     Ok(result)
 }
 
-/// A frozen lock can omit an optional on a platform-filtered install. When
-/// assembling a new graph, require evidence for the specific release too.
-pub(crate) fn account_for_platforms(
-    declarations: &mut Declarations<'_>,
-    config: &WorkspaceConfig,
-    importer: &str,
-    sources: &[&Value],
-    registry: Option<&crate::RegistryMetadata>,
-    links: &super::workspace_links::WorkspaceLinks<'_>,
-) {
-    let Some(targets) = config.resolution_platforms() else {
-        return;
-    };
-    declarations.retain(|name, (group, spec)| {
-        if *group != "optionalDependencies"
-            || (sources.iter().any(|doc| {
-                schema::DEPENDENCY_GROUPS
-                    .iter()
-                    .any(|field| doc["importers"][importer][*field].get(*name).is_some())
-            }) && !matches!(
-                links.link_evidence(importer, group, name, spec, sources, registry),
-                super::workspace_links::LinkEvidence::Fresh(_)
-            ))
-        {
-            return true;
-        }
-        if links.implicit_optional(importer, name, spec, registry) {
-            return !config.resolution.lock.exclude_links_from_lockfile;
-        }
-        registry.and_then(|r| excluded_on_all_targets(config, r, targets, name, spec)) != Some(true)
-    });
-}
-
 pub(crate) fn excluded_on_all_targets(
     config: &WorkspaceConfig,
     registry: &crate::RegistryMetadata,
@@ -517,7 +484,8 @@ pub(crate) fn check_manifest(
                         .get(name.as_str())
                         .is_some_and(|(g, s)| *g == group && s == specifier)
                 {
-                    ws.check_pin(document, importer, name, specifier, version, importer)?;
+                    let declaration = ws.links.classify(importer, name, specifier)?;
+                    ws.check_pin(document, &declaration, version)?;
                 }
                 if version.starts_with("link:") {
                     continue;
@@ -767,7 +735,8 @@ impl<'a> Overrides<'a> {
         }
         if npm_range_grammar(self.config) {
             // A non-registry selector or pin has no range-membership check.
-            let ok = npm_range_membership(range, version, self.config).unwrap_or(true);
+            let ok = npm_range_membership(range, version, self.config.runner_semantics())
+                .unwrap_or(true);
             if ok {
                 let mut pairs = self.verified_pairs.borrow_mut();
                 if pairs.len() < 128 {
