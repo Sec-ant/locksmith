@@ -3,7 +3,7 @@
 //! See pnpm/crates/lockfile/src/next_format at pnpm v12.29.0 / v13 alpha.
 mod bindings;
 use crate::model::graph::{
-    InstancePeers as Peers, PeerBinding as Binding, PeerSelections as Table,
+    CompactReference, InstancePeers as Peers, PeerBinding as Binding, PeerSelections as Table,
 };
 pub(crate) use bindings::Bindings;
 mod flow;
@@ -18,7 +18,6 @@ use crate::{
     model::{patch, schema},
 };
 use graph::Instances;
-pub(crate) use graph::Unresolved;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Object = Map<String, Value>;
@@ -80,7 +79,7 @@ fn entries<'a>(record: &'a Value, field: &str) -> impl Iterator<Item = (&'a Stri
 #[derive(Debug, Default)]
 pub(super) struct Hints {
     bindings: std::sync::Arc<Table>,
-    pub(super) unresolved: Vec<Unresolved>,
+    pub(super) unresolved: Vec<CompactReference>,
     inferred: BTreeSet<String>,
     // pnpm 12.19–12.21 read dependency flags from a separate project map.
     separate_meta: bool,
@@ -120,6 +119,7 @@ pub(super) fn decode(
         });
     let projects = projects::expand(root, repair)?;
     let mut graph = Instances {
+        repairing: repair,
         patch_policy,
         ..Default::default()
     };
@@ -127,9 +127,7 @@ pub(super) fn decode(
     let mut separate_specifiers = BTreeSet::new();
     let mut remaining = EXPANSION_LIMIT;
     for (key, record) in take_map(root, "packages")? {
-        if repair && record.get("snapshots").is_some() {
-            graph.variant_lists.insert(key.clone());
-        }
+        let variants_listed = repair && record.get("snapshots").is_some();
         let separate = record.get("specifiers").is_some();
         let (metadata, variants) = packages::split(&key, object(record, &key)?, &mut remaining)?;
         // Match pnpm's file_directory ID. A terminal parenthesis in a
@@ -139,6 +137,9 @@ pub(super) fn decode(
             .then(|| format!("{key}/"));
         graph.add_package(&key, terminated.as_deref().unwrap_or(&key), variants);
         let id = terminated.unwrap_or(key);
+        if variants_listed {
+            graph.variant_lists.insert(id.clone());
+        }
         if separate {
             separate_specifiers.insert(id.clone());
         }

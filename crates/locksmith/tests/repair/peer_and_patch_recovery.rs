@@ -343,11 +343,6 @@ fn parse_branch(doc: &Value) -> Lockfile {
 }
 
 fn repair_v13_branches(doc: &Value, parents: &[&Lockfile]) -> Result<Lockfile, LockfileError> {
-    let config = WorkspaceConfig::from_pnpm_version(
-        &json!({"lockfile":{"format":"v13"}}),
-        &"12.31.0".parse().unwrap(),
-    )
-    .unwrap();
     let mut manifests = BTreeMap::from([(".".into(), json!({}))]);
     for id in ["left", "right"] {
         manifests.insert(
@@ -355,10 +350,23 @@ fn repair_v13_branches(doc: &Value, parents: &[&Lockfile]) -> Result<Lockfile, L
             json!({"dependencies":{format!("bridge-{id}"):"1.0.0","plugin":"1.0.0"}}),
         );
     }
+    repair_v13(doc, &manifests, parents)
+}
+
+fn repair_v13(
+    doc: &Value,
+    manifests: &BTreeMap<String, Value>,
+    parents: &[&Lockfile],
+) -> Result<Lockfile, LockfileError> {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
     repair(
         &doc.to_string(),
         &RepairContext {
-            manifests: &manifests,
+            manifests,
             configuration: &config,
             patches: &BTreeMap::new(),
             parents: &parents.iter().map(|&p| (p, &config)).collect::<Vec<_>>(),
@@ -366,6 +374,75 @@ fn repair_v13_branches(doc: &Value, parents: &[&Lockfile]) -> Result<Lockfile, L
             no_orphans: false,
         },
     )
+}
+
+#[test]
+fn v13_restoring_an_ancestor_recovers_the_newly_reachable_peer_variant() {
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"dependencies":{"outer":"1.0.0"}})),
+        (
+            "app".into(),
+            json!({"dependencies":{"host":"2.0.0","plugin":"1.0.0"}}),
+        ),
+    ]);
+    let full = json!({
+        "lockfileVersion":"13.0","projects":manifests,
+        "packages":{
+            "outer@1.0.0":{"integrity":"sha512-outer","dependencies":{"inner":"1.0.0"}},
+            "inner@1.0.0":{"integrity":"sha512-inner","dependencies":{"host":"1.0.0","plugin":"1.0.0"}},
+            "host@1.0.0":{"integrity":"sha512-one"},
+            "host@2.0.0":{"integrity":"sha512-two"},
+            PLUGIN:{"integrity":"sha512-plugin","peerDependencies":{"host":"*"},"snapshots":[
+                {"peerDependencies":{"host":{"version":"1.0.0"}}},
+                {"peerDependencies":{"host":{"version":"2.0.0"}}}
+            ]}
+        }
+    });
+    let parent = parse_branch(&full);
+    for mut doc in [full.clone(), without_plugin_variant(full, Some(0))] {
+        // Inner has no other path from a project while outer is missing.
+        for remove_outer in [false, true] {
+            if remove_outer {
+                doc["packages"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("outer@1.0.0");
+            }
+            let lock = repair_v13(&doc, &manifests, &[&parent]).unwrap();
+            assert_eq!(
+                lock.project().unwrap()["snapshots"]["inner@1.0.0"]["dependencies"]["plugin"],
+                "1.0.0(host@1.0.0)"
+            );
+            assert!(lock.documents_equal(&parent));
+        }
+    }
+}
+
+#[test]
+fn v13_recovers_the_unbound_directory_variant_after_path_normalization() {
+    for dir in ["lib", "lib(x)", "lib(", "lib)"] {
+        let root = json!({"dependencies":{"lib":format!("file:{dir}")}});
+        let other = json!({"dependencies":{"lib":format!("file:../{dir}"),"host":"1.0.0"}});
+        let manifests = BTreeMap::from([(".".into(), root), ("other".into(), other)]);
+        let key = format!("lib@file:{dir}");
+        let mut doc = json!({
+            "lockfileVersion":"13.0","projects":manifests,
+            "packages":{
+                key.clone():{"peerDependencies":{"host":{"specifier":"*","optional":true}},
+                    "snapshots":[{},{"peerDependencies":{"host":{"version":"1.0.0"}}}]},
+                "host@1.0.0":{"integrity":"sha512-host"}
+            }
+        });
+        doc["projects"]["other"]["dependencies"]["lib"] =
+            json!({"specifier":format!("file:../{dir}"),"version":format!("file:{dir}")});
+        let parent = parse_branch(&doc);
+        doc["packages"][key]["snapshots"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let lock = repair_v13(&doc, &manifests, &[&parent]).unwrap();
+        assert!(lock.documents_equal(&parent), "{dir}: {:?}", lock.project());
+    }
 }
 
 #[test]
@@ -573,14 +650,27 @@ fn v13_compact_peer_conflicts_require_two_witnesses_for_the_same_live_edge() {
         doc["packages"]["orphan@1.0.0"]["dependencies"]["plugin"] =
             json!({"version":"1.0.0", "with":{"host":host}});
     }
-    let restored = repair_v13_branches(
-        &damaged,
-        &[&parse_branch(&full), &parse_branch(&alternative)],
-    )
-    .unwrap();
-    assert_eq!(
-        restored.project().unwrap()["snapshots"]["orphan@1.0.0"]["dependencies"]["plugin"],
-        "1.0.0"
+    let parents = [&parse_branch(&full), &parse_branch(&alternative)];
+    for remove_bridge in [false, true] {
+        if remove_bridge {
+            damaged["packages"]
+                .as_object_mut()
+                .unwrap()
+                .remove("bridge-right@1.0.0");
+        }
+        let restored = repair_v13_branches(&damaged, &parents).unwrap();
+        assert_eq!(
+            restored.project().unwrap()["snapshots"]["orphan@1.0.0"]["dependencies"]["plugin"],
+            "1.0.0"
+        );
+    }
+
+    // The very same disagreement matters if the restored bridge reaches the orphan.
+    full["packages"]["bridge-right@1.0.0"]["dependencies"]["orphan"] = json!("1.0.0");
+    let error = repair_v13_branches(&damaged, &[&parse_branch(&full), parents[1]]).unwrap_err();
+    assert!(
+        matches!(error, LockfileError::ResolutionRequired { path, .. }
+        if path == ["snapshots", "orphan@1.0.0", "dependencies", "plugin"])
     );
 }
 
@@ -2140,4 +2230,71 @@ fn v13_repair_rebinds_an_optional_peer_without_a_specifier() {
             .unwrap(),
         yaml
     );
+}
+
+#[test]
+fn v13_retargeting_to_an_existing_snapshot_checks_newly_reachable_references() {
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"dependencies":{"outer":"1.0.0"}})),
+        (
+            "app".into(),
+            json!({"dependencies":{
+                "outer":"1.0.0","adapter":"1.0.0","host":"2.0.0","plugin":"1.0.0"
+            }}),
+        ),
+    ]);
+    let adapter = json!({"version":"2.0.0","with":{"engine":"1.0.0"}});
+    let mut full = json!({
+        "lockfileVersion":"13.0","projects":manifests,
+        "packages":{
+            "outer@1.0.0":{"integrity":"sha512-outer","peerDependencies":{"adapter":"*"},"snapshots":[
+                {"peerDependencies":{"adapter":{"version":"1.0.0"}}},
+                {"peerDependencies":{"adapter":adapter},"dependencies":{"inner":"1.0.0"}}
+            ]},
+            "adapter@1.0.0":{"integrity":"sha512-first"},
+            "adapter@2.0.0":{"integrity":"sha512-second",
+                "peerDependencies":{"engine":{"specifier":"*","version":"1.0.0"}}},
+            "engine@1.0.0":{"integrity":"sha512-engine"},
+            "inner@1.0.0":{"integrity":"sha512-inner","dependencies":{"host":"1.0.0","plugin":"1.0.0"}},
+            "host@1.0.0":{"integrity":"sha512-one"},
+            "host@2.0.0":{"integrity":"sha512-two"},
+            PLUGIN:{"integrity":"sha512-plugin","peerDependencies":{"host":"*"},"snapshots":[
+                {"peerDependencies":{"host":{"version":"1.0.0"}}},
+                {"peerDependencies":{"host":{"version":"2.0.0"}}}
+            ]}
+        }
+    });
+    full["projects"]["."]["dependencies"]["outer"] =
+        json!({"specifier":"1.0.0","with":{"adapter":adapter}});
+    let parent = parse_branch(&full);
+    let outer = |lock: &Lockfile| {
+        lock.project().unwrap()["importers"]["."]["dependencies"]["outer"]["version"].clone()
+    };
+    assert_eq!(outer(&parent), "1.0.0(adapter@2.0.0(engine@1.0.0))");
+
+    // Adapter 2 has only one engine, so its selector is redundant on the
+    // package. The importer retains the nested selector. Without a literal
+    // match it initially falls back to outer's first instance, hiding inner.
+    let mut damaged = without_plugin_variant(full, Some(0));
+    damaged["packages"]["outer@1.0.0"]["snapshots"][1]["peerDependencies"]["adapter"]
+        .as_object_mut()
+        .unwrap()
+        .remove("with");
+    let fallback = parse_branch(&damaged);
+    assert_eq!(outer(&fallback), "1.0.0(adapter@1.0.0)");
+    assert_eq!(
+        fallback.project().unwrap()["snapshots"]["inner@1.0.0"]["dependencies"]["plugin"],
+        "1.0.0(host@2.0.0)"
+    );
+    fallback.validate(Default::default()).unwrap();
+
+    // Both outer instances exist and inner's wrong plugin still resolves.
+    // No missing target forces a walk after the importer changes its pin.
+    let repaired = repair_v13(&damaged, &manifests, &[&parent]).unwrap();
+    assert_eq!(outer(&repaired), outer(&parent));
+    assert_eq!(
+        repaired.project().unwrap()["snapshots"]["inner@1.0.0"]["dependencies"]["plugin"],
+        "1.0.0(host@1.0.0)"
+    );
+    assert!(repaired.documents_equal(&parent));
 }

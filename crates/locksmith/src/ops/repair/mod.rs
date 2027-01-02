@@ -365,7 +365,7 @@ impl RepairInput {
         let mut restored_peers = graph::PeerSelections::new();
         // Reconstructing an existing compact pin is not a provider edit.
         let edited_importers = matches!(result, Cow::Owned(_));
-        let rekey = evidence.qualify_compact_references(&mut result, &mut restored_peers)?;
+        evidence.qualify_compact_references(&mut result, &mut restored_peers, None)?;
         loop {
             let scope = match lock
                 .raw_graph_for(&result, DocumentKind::Project)
@@ -375,7 +375,7 @@ impl RepairInput {
                 Err(_) => {
                     visit_reachable(
                         &mut result,
-                        Some(&evidence),
+                        Some(&mut evidence),
                         links.as_ref(),
                         &roots,
                         &mut changed_links,
@@ -385,6 +385,13 @@ impl RepairInput {
                         .check_scope(&roots, Some(context.configuration))?
                 }
             };
+            // A corrected pin can expose an existing, valid-looking subgraph
+            // without a missing record to trigger the recovery walk.
+            let active = evidence.newly_reachable(scope.closure());
+            if !active.is_empty() {
+                evidence.qualify(&mut result, &mut restored_peers, &active)?;
+                continue;
+            }
             if let Some(links) = &links
                 && links.needs_repair(&scope)?
             {
@@ -503,8 +510,8 @@ impl RepairInput {
             Some(context.patches),
         )?;
         drop(evidence);
-        let refresh_compact = rekey
-            || (matches!(result, Cow::Owned(_)) && !lock.unresolved_project_edges().is_empty());
+        let refresh_compact = (matches!(result, Cow::Owned(_)) || !restored_peers.is_empty())
+            && !lock.unresolved_project_edges().is_empty();
         let mut repaired = match result {
             Cow::Borrowed(_) => lock.clone(),
             Cow::Owned(doc) => lock.edit_project(&doc)?,
@@ -538,7 +545,7 @@ fn compatible_hook_extensions(target: &WorkspaceConfig, source: &WorkspaceConfig
 
 fn visit_reachable(
     doc: &mut Cow<'_, Value>,
-    evidence: Option<&Evidence<'_>>,
+    mut evidence: Option<&mut Evidence<'_>>,
     links: Option<&fixed_links::FixedLinks<'_>>,
     roots: &BTreeSet<String>,
     changed_links: &mut Vec<fixed_links::ReplacedLink>,
@@ -550,7 +557,14 @@ fn visit_reachable(
         .iter()
         .filter_map(|id| doc["importers"].get(id).map(|importer| (id, importer)))
     {
-        enqueue(doc, "importers", id, importer, evidence, &mut pending)?;
+        enqueue(
+            doc,
+            "importers",
+            id,
+            importer,
+            evidence.as_deref(),
+            &mut pending,
+        )?;
     }
     let mut donor: Option<resolve::ResolvedProject> = None;
     while !pending.is_empty() {
@@ -563,7 +577,10 @@ fn visit_reachable(
                 ("packages", pin::package_key(&key)),
                 ("snapshots", key.as_str()),
             ] {
-                let Some(evidence) = evidence.filter(|_| doc[section].get(id).is_none()) else {
+                let Some(evidence) = evidence
+                    .as_deref()
+                    .filter(|_| doc[section].get(id).is_none())
+                else {
                     continue;
                 };
                 if let Some(record) = evidence.record(doc, section, id)? {
@@ -579,12 +596,24 @@ fn visit_reachable(
                     deferred.insert((section, id.to_owned()));
                 }
             }
-            enqueue_snapshot(doc, &key, evidence, links, &mut pending, changed_links)?;
+            if let Some(evidence) = evidence.as_deref_mut() {
+                evidence.qualify_compact_references(doc, restored_peers, Some(&key))?;
+            }
+            enqueue_snapshot(
+                doc,
+                &key,
+                evidence.as_deref(),
+                links,
+                &mut pending,
+                changed_links,
+            )?;
         }
         if deferred.is_empty() {
             break;
         }
-        let evidence = evidence.expect("deferred records require evidence");
+        let evidence = evidence
+            .as_deref()
+            .expect("deferred records require evidence");
         // Importer repairs already contain the desired pins. They cannot serve
         // as independent evidence for reconstructing those same instances.
         let source = evidence.lock.project().expect("parsed project");

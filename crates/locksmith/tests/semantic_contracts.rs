@@ -2064,6 +2064,275 @@ fn v13_recovery_rekeys_the_consumers_of_a_missing_peer_provider() {
     }
 }
 
+// Only the declared ranges belong in the manifests. The nested selectors
+// and the selected instances must come from the wire graph and its parents.
+fn peer_manifests(parent: &Lockfile) -> BTreeMap<String, serde_json::Value> {
+    let mut manifests = BTreeMap::new();
+    for (id, project) in parent.project().unwrap()["importers"].as_object().unwrap() {
+        let mut manifest = json!({});
+        for (name, pin) in project["dependencies"].as_object().into_iter().flatten() {
+            manifest["dependencies"][name] = pin["specifier"].clone();
+        }
+        manifests.insert(id.clone(), manifest);
+    }
+    manifests
+}
+
+fn assert_v13_peer_recovery(parent: &Lockfile, configuration: &WorkspaceConfig) {
+    parent.validate(Default::default()).unwrap();
+    assert_record_recovery(
+        parent,
+        &RepairContext {
+            manifests: &peer_manifests(parent),
+            configuration,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: true,
+        },
+    );
+}
+
+#[test]
+fn v13_recovery_keeps_distinct_consumers_when_a_selected_provider_is_missing() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"},"dedupePeers":false}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let provider = |host: &str| json!({"version":"1.0.0","with":{"host":host}});
+    let project = |host: &str| {
+        json!({"dependencies":{
+            "host":host,
+            "p":{"specifier":"1.0.0","with":{"host":host}},
+            "q":{"specifier":"1.0.0","with":{"p":provider(host)}}
+        }})
+    };
+    // Both q instances name p@1.0.0. Only the nested host selector
+    // distinguishes their keys when one of the p instances is removed.
+    let doc = json!({
+        "lockfileVersion":"13.0",
+        "settings":{"dedupePeers":false},
+        "projects":{".":{},"left":project("1.0.0"),"right":project("2.0.0")},
+        "packages":{
+            "host@1.0.0":{"integrity":"sha512-one"},
+            "host@2.0.0":{"integrity":"sha512-two"},
+            "p@1.0.0":{"integrity":"sha512-p","peerDependencies":{"host":"*"},"snapshots":[
+                {"peerDependencies":{"host":{"version":"1.0.0"}}},
+                {"peerDependencies":{"host":{"version":"2.0.0"}}}
+            ]},
+            "q@1.0.0":{"integrity":"sha512-q","peerDependencies":{"p":"*"},"snapshots":[
+                {"peerDependencies":{"p":provider("1.0.0")}},
+                {"peerDependencies":{"p":provider("2.0.0")}}
+            ]}
+        }
+    });
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    let importers = &parent.project().unwrap()["importers"];
+    for (id, host) in [("left", "1.0.0"), ("right", "2.0.0")] {
+        assert_eq!(
+            importers[id]["dependencies"]["q"]["version"],
+            format!("1.0.0(p@1.0.0(host@{host}))")
+        );
+    }
+    assert_v13_peer_recovery(&parent, &config);
+
+    let mut named = doc.clone();
+    named["packages"]["p@1.0.0"]["snapshots"][0]["peerDependencies"]["host"]["version"] =
+        json!("host@1.0.0");
+    assert_v13_peer_recovery(&Lockfile::parse(&named.to_string()).unwrap(), &config);
+
+    let mut named = doc;
+    named["packages"]["q@1.0.0"]["snapshots"][0]["peerDependencies"]["p"]["with"]["host"] =
+        json!("host@1.0.0");
+    assert_v13_peer_recovery(&Lockfile::parse(&named.to_string()).unwrap(), &config);
+}
+
+#[test]
+fn v13_an_empty_provider_selector_preserves_the_unbound_instance() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let doc = json!({"lockfileVersion":"13.0","projects":{
+        ".":{"dependencies":{"p":"1.0.0","q":{"specifier":"1.0.0","with":{"p":{"version":"1.0.0","with":{}}}}}},
+        "app":{"dependencies":{"host":"1.0.0","p":"1.0.0","q":{"specifier":"1.0.0","with":{"p":{"version":"1.0.0","with":{"host":"1.0.0"}}}}}}
+    },"packages":{
+        "host@1.0.0":{"integrity":"sha512-host"},
+        "p@1.0.0":{"integrity":"sha512-p","peerDependencies":{"host":{"specifier":"*","optional":true}},
+            "snapshots":[{},{"peerDependencies":{"host":{"version":"1.0.0"}}}]},
+        "q@1.0.0":{"integrity":"sha512-q","peerDependencies":{"p":"*"},"snapshots":[
+            {"peerDependencies":{"p":{"version":"1.0.0","with":{}}}},
+            {"peerDependencies":{"p":{"version":"1.0.0","with":{"host":"1.0.0"}}}}
+        ]}
+    }});
+    assert_v13_peer_recovery(&Lockfile::parse(&doc.to_string()).unwrap(), &config);
+}
+
+#[test]
+fn v13_an_implicit_binding_can_satisfy_a_nested_selector_without_a_parent() {
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{
+            "q":"1.0.0","p":"1.0.0","host":"1.0.0","engine":"1.0.0"
+        }}),
+    )]);
+    let input = json!({"lockfileVersion":"13.0","projects":manifests,"packages":{
+        "engine@1.0.0":{"integrity":"sha512-e"},
+        "host@1.0.0":{"integrity":"sha512-h","peerDependencies":{"engine":{"version":"1.0.0","specifier":"*"}}},
+        "p@1.0.0":{"integrity":"sha512-p","peerDependencies":{"host":{"version":"1.0.0","specifier":"*"}}},
+        "q@1.0.0":{"integrity":"sha512-q","peerDependencies":{"p":{"specifier":"*","version":"1.0.0",
+            "with":{"host":{"version":"1.0.0","with":{"engine":"1.0.0"}}}}}}
+    }}).to_string();
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let lock = repair(
+        &input,
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(lock.to_yaml(Default::default()).unwrap(), input);
+    assert!(lock.documents_equal(&Lockfile::parse(&input).unwrap()));
+}
+
+#[test]
+fn v13_an_explicit_incoming_selector_beats_a_parents_implicit_tie() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let mut doc = json!({"lockfileVersion":"13.0","projects":{
+        ".":{"dependencies":{"host":"1.0.0","q":{"specifier":"1.0.0","with":{
+            "p":{"version":"1.0.0","with":{"host":"1.0.0"}}
+        }}}},
+        "app":{"dependencies":{"p":"1.0.0","host":"2.0.0"}}
+    },"packages":{
+        "host@1.0.0":{"integrity":"sha512-one"},
+        "host@2.0.0":{"integrity":"sha512-two"},
+        "p@1.0.0":{"integrity":"sha512-p","peerDependencies":{"host":"*"},"snapshots":[
+            {"peerDependencies":{"host":{"version":"1.0.0"}}},
+            {"peerDependencies":{"host":{"version":"2.0.0"}}}
+        ]},
+        "q@1.0.0":{"integrity":"sha512-q","peerDependencies":{"p":{"specifier":"*","version":"1.0.0"}}}
+    }});
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    let deps = &mut doc["projects"]["."]["dependencies"];
+    deps["host"] = json!("2.0.0");
+    deps["q"]["with"]["p"]["with"]["host"] = json!("2.0.0");
+    doc["packages"]["p@1.0.0"]["snapshots"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    doc["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host@1.0.0");
+    let text = doc.to_string();
+    let current = Lockfile::parse(&text).unwrap();
+    current.validate(Default::default()).unwrap();
+    let repaired = repair(
+        &text,
+        &RepairContext {
+            manifests: &peer_manifests(&current),
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: true,
+        },
+    )
+    .unwrap();
+    assert!(repaired.documents_equal(&current));
+    assert_eq!(repaired.to_yaml(Default::default()).unwrap(), text);
+}
+
+#[test]
+fn v13_a_new_nested_provider_beats_an_older_parent_with_both_variants() {
+    let text = include_str!("fixtures/outer-renderer/v13-installed.yaml");
+    let parent = Lockfile::parse(text).unwrap();
+    let mut doc: serde_json::Value = serde_saphyr::from_str(text).unwrap();
+    // The old card is gone because its consumer moved to engine 3.
+    // Its surviving sibling and the parent's old choice have identical
+    // host and renderer releases, but different nested engine instances.
+    let seed = &mut doc["projects"]["apps/aa-seed"]["dependencies"];
+    seed["engine"] = json!("3.0.0");
+    seed["host"] = json!({"specifier":"2.0.0","with":{"renderer":{
+        "version":"1.0.0","with":{"engine":"3.0.0"}
+    }}});
+    doc["packages"]["card@1.0.0"]["snapshots"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let text = doc.to_string();
+    let current = Lockfile::parse(&text).unwrap();
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"resolvePeersFromWorkspaceRoot":false}),
+        &"13.0.0-alpha.0".parse().unwrap(),
+    )
+    .unwrap();
+    let repaired = repair(
+        &text,
+        &RepairContext {
+            manifests: &peer_manifests(&current),
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(repaired.to_yaml(Default::default()).unwrap(), text);
+}
+
+#[test]
+fn v13_a_restored_ordinary_ancestor_supplies_the_selected_peer() {
+    let mut doc: serde_json::Value =
+        serde_saphyr::from_str(include_str!("fixtures/outer-renderer/v13-base.yaml")).unwrap();
+    let deps = &mut doc["projects"]["apps/aaa-stable"]["dependencies"];
+    doc["packages"]["bridge@1.0.0"] = json!({
+        "integrity":"sha512-bridge",
+        "dependencies":std::mem::replace(deps, json!({"bridge":"1.0.0"}))
+    });
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"resolvePeersFromWorkspaceRoot":false}),
+        &"13.0.0-alpha.0".parse().unwrap(),
+    )
+    .unwrap();
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    assert_v13_peer_recovery(&parent, &config);
+}
+
+#[test]
+fn v13_recovery_preserves_outer_renderer_bindings_in_native_graphs() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"resolvePeersFromWorkspaceRoot":false}),
+        &"13.0.0-alpha.0".parse().unwrap(),
+    )
+    .unwrap();
+    for text in [
+        include_str!("fixtures/outer-renderer/v13-base.yaml"),
+        include_str!("fixtures/outer-renderer/v13-installed.yaml"),
+        include_str!("fixtures/outer-renderer/v13-viewer-base.yaml"),
+        include_str!("fixtures/outer-renderer/v13-viewer-installed.yaml"),
+    ] {
+        let parent = Lockfile::parse_for_pnpm(text, config.pnpm_version.as_ref()).unwrap();
+        assert_v13_peer_recovery(&parent, &config);
+    }
+}
+
 #[test]
 fn v13_a_surviving_optional_peer_must_not_leak_into_another_workspace() {
     let config = WorkspaceConfig::from_pnpm_version(

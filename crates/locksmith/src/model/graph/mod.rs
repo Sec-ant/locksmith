@@ -43,6 +43,20 @@ impl<'cfg> From<Option<&'cfg crate::WorkspaceConfig>> for Policy<'cfg> {
     }
 }
 
+/// A compact pin can still have a target after a variant is lost. Keep the
+/// original request when the reader had to fall back to a different binding.
+#[derive(Debug)]
+pub(crate) struct CompactReference {
+    pub(crate) section: &'static str,
+    pub(crate) id: String,
+    pub(crate) group: &'static str,
+    pub(crate) name: String,
+    pub(crate) selector: Option<Value>,
+    pub(crate) sole_variant: bool,
+    pub(crate) inherited_from: Option<(&'static str, String)>,
+    pub(crate) rank: Option<(std::cmp::Reverse<usize>, usize)>,
+}
+
 // A v13 declaration can coexist with an ordinary fallback of the same name.
 // The role belongs to the selected instance, even when it has no bindings.
 #[derive(Clone, Copy)]

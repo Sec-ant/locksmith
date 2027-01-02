@@ -357,12 +357,20 @@ bindings.
 
 In v13, deleting a package can shorten the keys of its consumers. Deleting
 one variant can also redirect a short reference to the only variant left.
-Repair retains the original selector while decoding, then reconciles the
-manifest before consulting parents for the remaining reachable references.
+Repair checks the selected provider chain against each explicit `with`.
+If the chain is missing, the selector keeps consumers distinct until
+their complete bindings can be verified. The graph walk consults parent
+evidence only for retained references, including ones first reached
+through a restored package. It compares normalized directory identities
+throughout.
+
 A parent must identify the same release and match the selector or the
-visible providers. Different parents can supply different instances. If
-they disagree about the same reference, repair reports the conflict. It
-rebuilds consumer keys from the restored bindings before writing the lock.
+visible providers. When versions tie, a sibling's full instance identity
+can distinguish nested bindings. Ordinary pins settle before peers that
+inherit them from an ancestor. Different parents can supply different
+instances. If they disagree about the same reference, repair reports the
+conflict. It rebuilds consumer keys from the restored bindings before
+writing the lock.
 
 ### Comparison with pnpm
 

@@ -1270,7 +1270,7 @@ impl Lockfile {
             .repair_project(Arc::make_mut(doc), &self.sources[0], policy)
     }
 
-    pub(crate) fn unresolved_project_edges(&self) -> &[v13::Unresolved] {
+    pub(crate) fn unresolved_project_edges(&self) -> &[graph::CompactReference] {
         self.sources[0].unresolved_project_edges()
     }
 

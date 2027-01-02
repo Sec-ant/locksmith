@@ -61,6 +61,7 @@ pub(super) struct Evidence<'a> {
     // that are still missing from the destination. The graph walk verifies
     // the package before recovering the corresponding snapshot and bindings.
     instances: HashMap<String, HashMap<String, pin::SnapshotKey<String>>>,
+    pending_compact: HashMap<&'a str, Vec<&'a graph::CompactReference>>,
     directories: resolve::directories::Inputs<'a>,
     rules: OnceCell<manifest::Overrides<'a>>,
     snapshot_releases: OnceCell<Vec<(&'a Value, HashSet<&'a str>)>>,
@@ -76,6 +77,7 @@ impl<'a> Evidence<'a> {
             lock,
             context,
             instances: HashMap::new(),
+            pending_compact: HashMap::new(),
             directories,
             rules: OnceCell::new(),
             snapshot_releases: OnceCell::new(),

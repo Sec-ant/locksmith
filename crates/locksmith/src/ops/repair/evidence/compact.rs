@@ -31,12 +31,8 @@ impl<'a> View<'a> {
     }
 
     fn selector_rank(self, key: &str, wanted: &Value) -> Option<(std::cmp::Reverse<usize>, usize)> {
-        self.matches_selector(key, wanted).then(|| {
-            (
-                std::cmp::Reverse(0),
-                self.lock.project_peer_selection(key).map_or(0, |p| p.len()),
-            )
-        })
+        self.selector_cost(key, wanted)
+            .map(|cost| (std::cmp::Reverse(0), cost))
     }
 
     fn binding(self, key: &str, name: &str) -> Option<&'a str> {
@@ -56,25 +52,22 @@ impl<'a> View<'a> {
         a == b || (!a.starts_with("link:") && !b.starts_with("link:") && package(a) == package(b))
     }
 
-    fn matches_selector(self, key: &str, selector: &Value) -> bool {
-        selector
-            .as_object()
-            .expect("validated selector")
-            .iter()
-            .all(|(name, wanted)| {
-                let Some(actual) = self.binding(key, name) else {
-                    return false;
-                };
-                self.same_release(name, actual, version(wanted).expect("validated reference"))
-                    && wanted.get("with").is_none_or(|nested| {
-                        let child = graph::snapshot_key(
-                            name,
-                            actual,
-                            graph::section(self.doc, "snapshots"),
-                        );
-                        self.matches_selector(&child, nested)
-                    })
-            })
+    // An explicit empty selector prefers the unbound instance even
+    // when nested below a provider whose release did not change.
+    fn selector_cost(self, key: &str, selector: &Value) -> Option<usize> {
+        let mut cost = self.lock.project_peer_selection(key).map_or(0, |p| p.len());
+        for (name, wanted) in selector.as_object().expect("validated selector") {
+            let actual = self.binding(key, name)?;
+            if !self.same_release(name, actual, version(wanted).expect("validated reference")) {
+                return None;
+            }
+            if let Some(nested) = wanted.get("with") {
+                let child =
+                    graph::snapshot_key(name, actual, graph::section(self.doc, "snapshots"));
+                cost += self.selector_cost(&child, nested)?;
+            }
+        }
+        Some(cost)
     }
 
     fn agreement(
@@ -115,6 +108,82 @@ impl<'a> View<'a> {
             }
         }
         Some((std::cmp::Reverse(same), absent))
+    }
+
+    // Equal release versions may still refer to different nested instances.
+    // A retained sibling must distinguish the candidate from the survivor.
+    fn better_binding(
+        self,
+        candidate: &str,
+        survivor: &str,
+        current: View<'_>,
+        owner: &Value,
+        id: &str,
+    ) -> bool {
+        let mut better = false;
+        for alias in self
+            .lock
+            .project_peer_selection(candidate)
+            .into_iter()
+            .flat_map(|p| p.keys())
+        {
+            let visible = schema::DEPENDENCY_GROUPS
+                .into_iter()
+                .find_map(|g| version(&owner[g][alias]))
+                .or_else(|| current.binding(id, alias))
+                .and_then(|v| current.target(alias, v));
+            if let Some(visible) = visible {
+                let candidate = self
+                    .binding(candidate, alias)
+                    .and_then(|v| self.target(alias, v));
+                if candidate.as_ref() != Some(&visible) {
+                    return false;
+                }
+                better |= current
+                    .binding(survivor, alias)
+                    .and_then(|v| current.target(alias, v))
+                    .as_ref()
+                    != Some(&visible);
+            }
+        }
+        better
+    }
+
+    fn breaks_tie(
+        self,
+        current: View<'_>,
+        gap: &graph::CompactReference,
+        raw: &str,
+        key: &pin::SnapshotKey<String>,
+    ) -> bool {
+        let name = &gap.name;
+        // The witness must have seen both instances. A parent with only
+        // its own choice cannot overrule an equally good current pin.
+        let Some(survivor) = self.target(name, raw) else {
+            return false;
+        };
+        if gap.group != "peerDependencies" {
+            return self.better_binding(
+                key.as_str(),
+                survivor.as_str(),
+                current,
+                &current.doc[gap.section][&gap.id],
+                &gap.id,
+            );
+        }
+        if let Some((section, ancestor)) = &gap.inherited_from {
+            let source = &current.doc[*section][ancestor];
+            return schema::DEPENDENCY_GROUPS
+                .into_iter()
+                .find_map(|g| version(&source[g][name]))
+                .and_then(|v| self.target(name, v))
+                .as_ref()
+                == Some(key);
+        }
+        // Without a visible ancestor pnpm breaks ties by array order.
+        // Recover a lost first variant only from a parent with both
+        // providers and no record of this fallback consumer.
+        gap.sole_variant && self.doc["snapshots"].get(&gap.id).is_none()
     }
 
     // Losing a peer can shorten its consumer's key too. Search only that
@@ -199,7 +268,7 @@ impl<'a> Evidence<'a> {
             {
                 continue;
             }
-            if selector.is_some_and(|wanted| !parent.matches_selector(key.as_str(), wanted)) {
+            if selector.is_some_and(|wanted| parent.selector_cost(key.as_str(), wanted).is_none()) {
                 continue;
             }
             if agreed.as_ref().is_some_and(|prior| prior != &key) {
@@ -216,23 +285,88 @@ impl<'a> Evidence<'a> {
     }
 
     pub(in crate::ops::repair) fn qualify_compact_references(
+        &mut self,
+        result: &mut Cow<'_, Value>,
+        restored: &mut graph::PeerSelections,
+        owner_id: Option<&str>,
+    ) -> Result<(), LockfileError> {
+        let gaps = self.lock.unresolved_project_edges();
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        // An absent ancestor can hide an intact consumer. Revisit its
+        // original references once, just before traversing that consumer.
+        if let Some(id) = owner_id {
+            if let Some(pending) = self.pending_compact.remove(id) {
+                self.qualify(result, restored, &pending)?;
+            }
+            return Ok(());
+        }
+        let live = OnceCell::new();
+        let mut active = Vec::new();
+        for gap in gaps {
+            if gap.section == "importers"
+                || live
+                    .get_or_init(|| graph::reachable(result))
+                    .snapshots
+                    .contains(&gap.id)
+            {
+                active.push(gap);
+            } else {
+                self.pending_compact.entry(&gap.id).or_default().push(gap);
+            }
+        }
+        self.qualify(result, restored, &active)
+    }
+
+    pub(in crate::ops::repair) fn newly_reachable(
+        &mut self,
+        scope: &graph::DependencyClosure,
+    ) -> Vec<&'a graph::CompactReference> {
+        let mut active = Vec::new();
+        self.pending_compact.retain(|id, gaps| {
+            let keep = !scope.snapshots.contains(*id);
+            if !keep {
+                active.append(gaps);
+            }
+            keep
+        });
+        active
+    }
+
+    pub(in crate::ops::repair) fn qualify(
         &self,
         result: &mut Cow<'_, Value>,
         restored: &mut graph::PeerSelections,
-    ) -> Result<bool, LockfileError> {
-        let gaps = self.lock.unresolved_project_edges();
-        if gaps.is_empty() {
-            return Ok(false);
+        gaps: &[&graph::CompactReference],
+    ) -> Result<(), LockfileError> {
+        let mut recovered = std::collections::HashSet::new();
+        // Repair ordinary pins before the peers that inherit them.
+        for peers in [false, true] {
+            let group = gaps
+                .iter()
+                .copied()
+                .filter(|gap| (gap.group == "peerDependencies") == peers);
+            self.qualify_group(result, restored, group, &mut recovered)?;
         }
+        Ok(())
+    }
+
+    fn qualify_group<'g>(
+        &self,
+        result: &mut Cow<'_, Value>,
+        restored: &mut graph::PeerSelections,
+        gaps: impl Iterator<Item = &'g graph::CompactReference>,
+        recovered: &mut std::collections::HashSet<String>,
+    ) -> Result<(), LockfileError> {
         let doc = result.as_ref();
         let current = View {
             lock: self.lock,
             doc,
         };
+        let original = self.lock.project().expect("project");
         let parents: Vec<_> = self.compact_parents(doc).collect();
         let mut edits = Vec::new();
-        let mut recovered = std::collections::HashSet::new();
-        let live = OnceCell::new();
         for gap in gaps {
             let (section, id, group, name) = (gap.section, &gap.id, gap.group, &gap.name);
             let importer = section == "importers";
@@ -241,7 +375,7 @@ impl<'a> Evidence<'a> {
                 continue;
             }
             let owner = &doc[section][id];
-            let entry = &self.lock.project().unwrap()[section][id][group][name];
+            let entry = &original[section][id][group][name];
             let mut field = group;
             if importer {
                 // A changed declaration may keep its installed version, even
@@ -253,12 +387,6 @@ impl<'a> Evidence<'a> {
                     continue;
                 };
                 field = retained;
-            } else if !live
-                .get_or_init(|| graph::reachable(doc))
-                .snapshots
-                .contains(id)
-            {
-                continue;
             }
             let raw = if provider {
                 current.binding(id, name)
@@ -293,7 +421,12 @@ impl<'a> Evidence<'a> {
                     };
                     if !score.is_some_and(|score| {
                         rank.is_none_or(|r| {
-                            score < r && (provider || doc["snapshots"].get(key.as_str()).is_none())
+                            let absent = original["snapshots"].get(key.as_str()).is_none();
+                            (score < r && (provider || absent))
+                                || (score == r
+                                    && absent
+                                    && gap.selector.is_none()
+                                    && parent.breaks_tie(current, gap, raw, &key))
                         })
                     }) {
                         return Ok(());
@@ -308,7 +441,10 @@ impl<'a> Evidence<'a> {
                     Ok(())
                 };
                 if provider {
-                    for key in parent.consumers(current, id) {
+                    // An exact consumer retains the identity of an unbound
+                    // peer even when its empty selector matches a sibling too.
+                    let exact = parent.doc["snapshots"].get(id).is_some();
+                    for key in parent.consumers(current, id).filter(|k| !exact || *k == id) {
                         consider(parent.binding(key, name).expect("matching peer"))?;
                     }
                 } else {
@@ -327,7 +463,7 @@ impl<'a> Evidence<'a> {
                 ));
             }
             if let Some(key) = selected {
-                let missing = doc["snapshots"].get(key.as_str()).is_none();
+                let missing = original["snapshots"].get(key.as_str()).is_none();
                 if missing {
                     recovered.insert(key.package().as_str().to_owned());
                 }
@@ -337,11 +473,15 @@ impl<'a> Evidence<'a> {
                     pin::reference(name, key.as_str())
                 };
                 if reference != raw {
-                    edits.push((gap, field, reference, missing || !provider));
+                    edits.push((
+                        gap,
+                        field,
+                        reference,
+                        missing || !provider || (gap.selector.is_some() && rank.is_none()),
+                    ));
                 }
             }
         }
-        let mut changed = false;
         for (gap, field, reference, direct) in edits {
             // A missing variant can change the first ancestor selected by a
             // peer cycle. Revisit a surviving provider edge only if its own
@@ -349,7 +489,6 @@ impl<'a> Evidence<'a> {
             if !direct && !recovered.contains(pin::package_key(&gap.id)) {
                 continue;
             }
-            changed = true;
             let (section, id, group, name) = (gap.section, &gap.id, gap.group, &gap.name);
             if section == "importers" {
                 result.to_mut()[section][id][field][name]["version"] = reference.into();
@@ -371,6 +510,6 @@ impl<'a> Evidence<'a> {
                 }
             }
         }
-        Ok(changed)
+        Ok(())
     }
 }

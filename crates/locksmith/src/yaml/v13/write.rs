@@ -413,7 +413,7 @@ impl Instances {
         }
         let mut defer_below = true;
         loop {
-            let actual = self.resolve()?;
+            let (actual, _) = self.resolve()?;
             // A provider can select the right index but acquire the wrong
             // identity through one of its own peers. pnpm names those edges
             // too, including references from outside the affected subtree.
