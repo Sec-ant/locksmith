@@ -2,7 +2,7 @@
 //! same selection rules tell the writer when a reference needs a "with".
 mod keys;
 use super::{GROUPS, Object, PEERS, Result, entries, invalid, put, take_map, version};
-use crate::{Value, model::pin};
+use crate::{Value, model::graph::CompactReference, model::pin};
 use petgraph::{
     algo::kosaraju_scc,
     graph::{DiGraph, NodeIndex},
@@ -16,6 +16,8 @@ pub(super) struct Instances {
     pub(super) nodes: Vec<(String, Value)>,
     pub(super) packages: HashMap<String, std::ops::Range<usize>>,
     pub(super) roots: usize,
+    pub(super) repairing: bool,
+    pub(super) variant_lists: HashSet<String>,
     pub(super) patch_policy: crate::model::patch::RangePolicy,
 }
 
@@ -44,15 +46,6 @@ fn selector<'a>(dep: &'a Value, name: &str) -> Result<Option<&'a Object>> {
         selector(peer, alias)?;
     }
     Ok(Some(entries))
-}
-
-fn names_binding(wanted: &Value, actual: &Value) -> bool {
-    version(wanted) == version(actual)
-        && wanted.get("with").is_none_or(|w| {
-            actual
-                .get("with")
-                .map_or_else(|| w.as_object().is_some_and(Object::is_empty), |a| a == w)
-        })
 }
 
 fn target(
@@ -121,6 +114,110 @@ impl Instances {
         Some((std::cmp::Reverse(same), absent))
     }
 
+    fn same_reference(&self, alias: &str, a: &str, b: &str) -> bool {
+        let resolve = |v| target(alias, v, &self.packages);
+        match (resolve(a), resolve(b)) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => {
+                // The release can itself be missing from a repair input.
+                pin::package_parts(a) == Some((alias, b))
+                    || pin::package_parts(b) == Some((alias, a))
+            }
+            _ => false,
+        }
+    }
+
+    fn matches_selector(&self, j: usize, wanted: &Object, resolved: Option<&Targets>) -> bool {
+        wanted.iter().all(|(alias, peer)| {
+            let Some(actual) = self.nodes[j].1[PEERS].get(alias) else {
+                return false;
+            };
+            let a = version(peer).expect("validated selector");
+            version(actual)
+                .is_some_and(|b| a == b || (self.repairing && self.same_reference(alias, a, b)))
+                && peer.get("with").is_none_or(|nested| {
+                    let wanted = nested.as_object().expect("validated selector");
+                    actual
+                        .get("with")
+                        .map_or_else(|| wanted.is_empty(), |v| v == nested)
+                        || resolved.is_some_and(|providers| {
+                            providers[j].get(alias).is_some_and(|&child| {
+                                self.matches_selector(child, wanted, resolved)
+                            })
+                        })
+                })
+        })
+    }
+
+    // On disk, a provider may omit an implicit part of its own selector.
+    // Check the resolved chain before detaching a fallback. Otherwise an
+    // absent variant can collapse distinct consumers onto one snapshot.
+    fn detach_fallbacks(&self, providers: &mut Targets) {
+        let mut missing = Vec::new();
+        for (i, selected) in providers.iter().enumerate() {
+            for (name, &j) in selected {
+                if let Some(wanted) = self.nodes[i].1[PEERS][name]
+                    .get("with")
+                    .and_then(Value::as_object)
+                    && !self.matches_selector(j, wanted, Some(providers))
+                {
+                    missing.push((i, name.clone()));
+                }
+            }
+        }
+        for (i, name) in missing {
+            providers[i].remove(&name);
+        }
+    }
+
+    // An empty or partial selector can still match a worse candidate.
+    // Only reconsider such matches on a collision. Ordinary partial
+    // selectors on healthy consumers continue to use their chosen target.
+    fn detach_collisions(&self, keys: &[String], providers: &mut Targets) -> bool {
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for key in keys {
+            if !seen.insert(key) {
+                duplicates.insert(key);
+            }
+        }
+        if duplicates.is_empty() {
+            return false;
+        }
+        for (i, selected) in providers.iter_mut().enumerate() {
+            if duplicates.contains(&keys[i]) {
+                selected.retain(|name, j| {
+                    self.nodes[i].1[PEERS][name]
+                        .get("with")
+                        .and_then(Value::as_object)
+                        .is_none_or(|w| w.len() >= entries(&self.nodes[*j].1, PEERS).count())
+                });
+            }
+        }
+        true
+    }
+
+    fn inherited(
+        &self,
+        mut owner: usize,
+        name: &str,
+        candidates: std::ops::Range<usize>,
+        parents: &[Option<usize>],
+        children: &Targets,
+    ) -> Option<(usize, usize)> {
+        while let Some(ancestor) = parents[owner] {
+            let linked = children[ancestor].get(name).copied().or_else(|| {
+                (ancestor < self.roots && pin::package_parts(&self.nodes[ancestor].0)?.0 == name)
+                    .then_some(ancestor)
+            });
+            if let Some(found) = linked.filter(|found| candidates.contains(found)) {
+                return Some((ancestor, found));
+            }
+            owner = ancestor;
+        }
+        None
+    }
+
     fn select(
         &self,
         owner: usize,
@@ -133,36 +230,22 @@ impl Instances {
         let Some(candidates) = target(name, reference, &self.packages) else {
             return Ok(None);
         };
-        if candidates.len() == 1 {
-            return Ok(Some(candidates.start));
-        }
         if let Some(wanted) = with
             && let Some(found) = candidates
                 .clone()
-                .filter(|&j| {
-                    wanted.iter().all(|(alias, peer)| {
-                        self.nodes[j].1[PEERS]
-                            .get(alias)
-                            .is_some_and(|actual| names_binding(peer, actual))
-                    })
-                })
+                .filter(|&j| self.matches_selector(j, wanted, None))
                 .min_by_key(|&j| entries(&self.nodes[j].1, PEERS).count())
         {
             return Ok(Some(found));
         }
-        if let Some((parent, children)) = above {
-            let mut current = owner;
-            while let Some(ancestor) = parent[current] {
-                let linked = children[ancestor].get(name).copied().or_else(|| {
-                    (ancestor < self.roots
-                        && pin::package_parts(&self.nodes[ancestor].0)?.0 == name)
-                        .then_some(ancestor)
-                });
-                if let Some(found) = linked.filter(|found| candidates.contains(found)) {
-                    return Ok(Some(found));
-                }
-                current = ancestor;
-            }
+        if candidates.len() == 1 {
+            return Ok(Some(candidates.start));
+        }
+        if let Some((parent, children)) = above
+            && let Some((_, found)) =
+                self.inherited(owner, name, candidates.clone(), parent, children)
+        {
+            return Ok(Some(found));
         }
         Ok(Some(
             candidates
@@ -210,7 +293,7 @@ impl Instances {
         parents
     }
 
-    pub(super) fn resolve(&self) -> Result<Selection> {
+    pub(super) fn resolve(&self) -> Result<(Selection, Vec<Option<usize>>)> {
         let mut chosen = vec![BTreeMap::new(); self.nodes.len()];
         for (i, (id, data)) in self.nodes.iter().enumerate() {
             // pnpm resolves children by alias. A manifest can repeat a name,
@@ -240,10 +323,13 @@ impl Instances {
                 }
             }
         }
-        Ok(Selection {
-            children: chosen,
-            providers,
-        })
+        Ok((
+            Selection {
+                children: chosen,
+                providers,
+            },
+            parents,
+        ))
     }
 
     // Propagate unsatisfied peer names through dependency cycles as a unit.
@@ -307,10 +393,114 @@ impl Instances {
         Ok(all)
     }
 
-    pub(super) fn restore(self, root: &mut Object) -> Result<super::Table> {
-        let selection = self.resolve()?;
+    pub(super) fn restore(
+        self,
+        root: &mut Object,
+        unresolved: Option<(&mut Vec<CompactReference>, &mut BTreeSet<String>)>,
+    ) -> Result<super::Table> {
+        let (mut selection, parents) = self.resolve()?;
+        if self.repairing {
+            self.detach_fallbacks(&mut selection.providers);
+        }
         let doc = Value::Object(std::mem::take(root));
-        let keys = self.keys(&doc, &selection.providers)?;
+        let mut keys = self.keys(&doc, &selection.providers)?;
+        if self.repairing && self.detach_collisions(&keys, &mut selection.providers) {
+            keys = self.keys(&doc, &selection.providers)?;
+        }
+        if let Some((gaps, inferred)) = unresolved {
+            let mut pinned = HashSet::new();
+            for (i, (id, data)) in self.nodes.iter().enumerate() {
+                for group in GROUPS.into_iter().chain((i < self.roots).then_some(PEERS)) {
+                    let targets = if group == PEERS {
+                        &selection.providers
+                    } else {
+                        &selection.children
+                    };
+                    for (name, dep) in entries(data, group) {
+                        let mut rank = None;
+                        let mut inherited_from = None;
+                        let mut sole_variant = false;
+                        if let Some(&j) = targets[i].get(name) {
+                            if let Some(wanted) = dep.get("with").and_then(Value::as_object) {
+                                // A consumer can specify the provider's nested
+                                // binding even when that provider omits its own
+                                // selector. A parent must not displace it on a tie.
+                                if self.matches_selector(j, wanted, Some(&selection.providers)) {
+                                    for (alias, peer) in wanted {
+                                        if peer.get("with").is_some() {
+                                            pinned.insert((keys[j].as_str(), alias.as_str()));
+                                        }
+                                    }
+                                }
+                                if self.matches_selector(j, wanted, None)
+                                    && entries(&self.nodes[j].1, PEERS).count() == wanted.len()
+                                {
+                                    continue;
+                                }
+                            } else {
+                                // A deleted variant with fewer or more optional
+                                // peers may leave a compatible but worse match.
+                                rank = self.agreement(i, j);
+                                if rank.is_some() && !self.variant_lists.contains(&self.nodes[j].0)
+                                {
+                                    continue;
+                                }
+                                if group == PEERS && rank.is_some() {
+                                    let range = target(
+                                        name,
+                                        version(dep).expect("resolved edge"),
+                                        &self.packages,
+                                    )
+                                    .expect("selected package");
+                                    sole_variant = range.len() == 1;
+                                    inherited_from = self
+                                        .inherited(i, name, range, &parents, &selection.children)
+                                        .map(|(a, _)| {
+                                            if a < self.roots {
+                                                ("snapshots", keys[a].clone())
+                                            } else {
+                                                ("importers", self.nodes[a].0.clone())
+                                            }
+                                        });
+                                }
+                            }
+                        } else if version(dep).is_some_and(|v| v.starts_with("link:")) {
+                            continue;
+                        }
+                        gaps.push(CompactReference {
+                            rank,
+                            inherited_from,
+                            sole_variant,
+                            section: if i < self.roots {
+                                "snapshots"
+                            } else {
+                                "importers"
+                            },
+                            id: keys.get(i).unwrap_or(id).clone(),
+                            group,
+                            name: name.clone(),
+                            selector: dep.get("with").cloned(),
+                        });
+                    }
+                }
+            }
+            gaps.retain(|gap| {
+                gap.group != PEERS
+                    || gap.selector.is_some()
+                    || gap.rank.is_none()
+                    || !pinned.contains(&(gap.id.as_str(), gap.name.as_str()))
+            });
+            if !gaps.is_empty() {
+                for (i, key) in keys.iter().enumerate() {
+                    let data = &self.nodes[i].1;
+                    if data.get("unboundPeerDependencies").is_none()
+                        && children(data).next().is_some()
+                    {
+                        inferred.insert(key.clone());
+                    }
+                }
+            }
+        }
         *root = super::object(doc, "document")?;
         self.materialize(root, selection, keys, super::duplicate_snapshot)
     }
@@ -324,7 +514,14 @@ impl Instances {
     ) -> Result<super::Table> {
         let mut bindings = BTreeMap::new();
         let packages = root.get("packages").unwrap_or(&Value::Null);
-        let unbound = self.unbound(&selection.children, packages)?;
+        let unbound = if self.nodes[..self.roots]
+            .iter()
+            .all(|(_, data)| data.get("unboundPeerDependencies").is_some())
+        {
+            Vec::new()
+        } else {
+            self.unbound(&selection.children, packages)?
+        };
         let mut snapshots = Object::new();
         let mut projects = Object::new();
         for (i, (id, mut record)) in self.nodes.into_iter().enumerate() {

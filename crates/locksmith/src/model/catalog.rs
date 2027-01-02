@@ -24,7 +24,11 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
         Self::interpreted(declared, effective, config)
     }
 
-    fn with_pin(declared: &'a str, reference: &str, config: Option<&'c WorkspaceConfig>) -> Self {
+    pub(super) fn with_pin(
+        declared: &'a str,
+        reference: &str,
+        config: Option<&'c WorkspaceConfig>,
+    ) -> Self {
         Self::interpreted(
             declared,
             pin::pinned_specifier(declared, reference, config),
@@ -125,14 +129,21 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
 
     /// Return the header version together with retention evidence, so
     /// callers never need to reinterpret the alias-qualified reference.
-    pub(crate) fn retained_version<'pin>(
+    pub(crate) fn retained_version(
         self,
+        source: &Value,
         name: &str,
         specifier: &str,
-        reference: &'pin str,
+        reference: &'a str,
         recorded: Option<&str>,
         config: &WorkspaceConfig,
-    ) -> Option<&'pin str> {
+    ) -> Option<&'a str> {
+        if self.effective.starts_with("file:") {
+            // The catalog names the file. Only a complete source can attest
+            // the package behind an aliased directory or archive.
+            return file_artifact_matches(source, name, self.effective, reference, None)
+                .then_some(self.effective);
+        }
         let (target, _) = pin::alias(self.effective).unwrap_or((name, self.effective));
         let version = pin::version_from_pin(name, target, pin::package_key(reference))?;
         pin::retains_interpreted_release(
@@ -211,6 +222,9 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
     }
 
     pub(crate) fn version_fits(self, version: &str, recorded_matches: bool) -> bool {
+        if let Some(path) = self.effective.strip_prefix("file:") {
+            return file_version_matches(path, version);
+        }
         let range = pin::alias(self.effective).map_or(self.effective, |(_, range)| range);
         match crate::DependencyRange::parse(range, self.runner) {
             Some(wanted) => crate::DependencyVersion::parse(version, self.runner)
@@ -226,9 +240,33 @@ impl<'a, 'c> CatalogSpecifier<'a, 'c> {
         .then_some(version)
     }
 
+    /// JavaScript writers can store the member release for a qualified
+    /// directory. An unpinned reader accepts either writer's encoding.
+    fn legacy_member_release(self, entry: &Value) -> bool {
+        if self.runner.native_resolver() {
+            return false;
+        }
+        let Some(version) = entry["version"].as_str() else {
+            return false;
+        };
+        if let Some(request) = self.effective.strip_prefix("workspace:") {
+            let request = request.trim();
+            let range = if request.starts_with('.') {
+                "*"
+            } else {
+                pin::workspace_request("", request).1
+            };
+            return !version.starts_with("file:")
+                && !version.starts_with("link:")
+                && super::workspace_links::frozen_member_version(self.runner, range, version);
+        }
+        crate::DependencyVersion::parse(version, self.runner).is_some()
+            && self.version_fits(version, true)
+    }
+
     pub(crate) fn link_entry_fits(self, entry: &Value) -> bool {
-        self.entry_version(entry).is_some()
-            || (entry["specifier"] == self.declared && entry["version"] == self.declared)
+        (entry["specifier"] == self.declared && entry["version"] == self.declared)
+            || (!self.runner.checks_catalog_link() && self.entry_version(entry).is_some())
     }
 }
 
@@ -283,8 +321,82 @@ pub(crate) fn requested<'a>(
     })
 }
 
-/// Keep the source declaration when every catalog consumer uses a workspace
-/// link. A fresh optional tag can also select a member without a registry pin.
+/// pnpm strips the real name from a qualified directory locator for the
+/// catalog header. Bare directories and links use the declaration instead.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalConsumer<'d> {
+    pub base: &'d str,
+    pub path: &'d str,
+    qualified_file: Option<&'d str>,
+}
+
+impl<'d> LocalConsumer<'d> {
+    pub(crate) fn version(self, declared: &'d str) -> &'d str {
+        self.qualified_file.unwrap_or(declared)
+    }
+
+    pub(crate) fn fits(self, spec: CatalogSpecifier<'_, '_>, entry: &Value) -> bool {
+        match self.qualified_file {
+            Some(version) => {
+                entry["specifier"] == spec.declared()
+                    && (entry["version"] == version || spec.legacy_member_release(entry))
+            }
+            None => spec.link_entry_fits(entry),
+        }
+    }
+}
+
+/// A file locator by itself is not evidence of an injected workspace member.
+pub(crate) fn local_consumer<'d>(
+    doc: &'d Value,
+    importer: &'d str,
+    name: &str,
+    reference: &'d str,
+    spec: Option<CatalogSpecifier<'_, '_>>,
+) -> Option<LocalConsumer<'d>> {
+    // An explicit artifact declaration takes precedence over injection
+    // settings and any stale link left by a previous workspace selection.
+    if spec.is_some_and(|s| s.declared().starts_with("file:")) {
+        return None;
+    }
+    if let Some(path) = reference.strip_prefix("link:") {
+        return Some(LocalConsumer {
+            base: importer,
+            path,
+            qualified_file: None,
+        });
+    }
+    if doc["settings"]["injectWorkspacePackages"] != true
+        && doc["importers"][importer]["dependenciesMeta"][name]["injected"] != true
+    {
+        return None;
+    }
+    let (package, path) = super::workspace_links::directory_target(doc, name, reference)?;
+    if let Some(spec) = spec {
+        let matches =
+            if let Some(request) = spec.declared().strip_prefix("workspace:").map(str::trim) {
+                request.starts_with('.') || pin::workspace_request(name, request).0 == package
+            } else {
+                let (target, selector) = spec.target_range(name);
+                target == package && spec.runner.implicit_workspace_selector(selector)
+            };
+        if !matches {
+            return None;
+        }
+    }
+    let qualified_file = reference
+        .strip_prefix(package)
+        .and_then(|s| s.strip_prefix('@'))
+        .and_then(|s| s.get(..("file:".len() + path.len())));
+    Some(LocalConsumer {
+        base: ".",
+        path,
+        qualified_file,
+    })
+}
+
+/// Keep the source declaration when every catalog consumer is local.
+/// A fresh optional tag can also select a member without a registry pin.
 pub(crate) fn record_linked_catalogs(
     doc: &mut Value,
     config: &WorkspaceConfig,
@@ -296,13 +408,6 @@ pub(crate) fn record_linked_catalogs(
     }
     let mut updates = Vec::new();
     for ((slot, name), users) in consumers(doc) {
-        if !users.iter().all(|(_, _, dep)| {
-            dep["version"]
-                .as_str()
-                .is_some_and(|v| v.starts_with("link:"))
-        }) {
-            continue;
-        }
         let entry = &doc["catalogs"][slot][name];
         let original = source.map(|input| &input["catalogs"][slot][name]);
         let Some(spec) = entry["specifier"]
@@ -311,10 +416,21 @@ pub(crate) fn record_linked_catalogs(
         else {
             continue;
         };
+        let interpreted = CatalogSpecifier::configured(spec, Some(config));
+        let mut versions = users.iter().map(|(id, _, dep)| {
+            let pin = local_consumer(doc, id, name, dep["version"].as_str()?, Some(interpreted))?;
+            Some(pin.version(spec))
+        });
+        let Some(Some(version)) = versions.next() else {
+            continue;
+        };
+        if versions.any(|other| other != Some(version)) {
+            continue;
+        }
         let (_, selector) = config.registry_request(name, spec);
         let recorded = original.is_some_and(|old| {
             old["specifier"] == spec
-                && old["version"] == spec
+                && old["version"] == version
                 && config
                     .catalogs
                     .get(slot)
@@ -327,14 +443,20 @@ pub(crate) fn record_linked_catalogs(
                 .any(|(_, group, _)| *group == "optionalDependencies")
             && pin::is_dist_tag(selector)
             && !config.valid_range(selector);
-        if entry["version"] != spec && (recorded || tagged) {
-            updates.push((slot.to_owned(), name.to_owned(), spec.to_owned()));
+        let linked = config.runner_semantics().checks_catalog_link() && entry.is_object();
+        if entry["version"] != version && (linked || recorded || tagged) {
+            updates.push((
+                slot.to_owned(),
+                name.to_owned(),
+                spec.to_owned(),
+                version.to_owned(),
+            ));
         }
     }
-    for (slot, name, spec) in updates {
+    for (slot, name, spec, version) in updates {
         let pin = &mut doc["catalogs"][slot][name];
-        pin["specifier"] = Value::String(spec.clone());
-        pin["version"] = Value::String(spec);
+        pin["specifier"] = Value::String(spec);
+        pin["version"] = Value::String(version);
     }
 }
 
@@ -572,6 +694,12 @@ pub(crate) fn tarball_snapshot_key(name: &str, url: &str, reference: &str) -> Op
     Some(format!("{package}@{candidate}"))
 }
 
+fn file_version_matches(path: &str, version: &str) -> bool {
+    version
+        .strip_prefix("file:")
+        .is_some_and(|v| super::workspace_links::same_path_target(path, v))
+}
+
 fn pin_matches(
     document: &Value,
     name: &str,
@@ -579,6 +707,12 @@ fn pin_matches(
     version: &str,
     reference: &str,
 ) -> bool {
+    if let Some(file) = spec
+        && let Some(path) = file.strip_prefix("file:")
+    {
+        return file_version_matches(path, version)
+            && file_artifact_matches(document, name, file, reference, None);
+    }
     if let Some(url) = spec.filter(|s| is_tarball_url(s)) {
         return tarball_record_matches(document, name, url, reference, version) == Some(true);
     }
@@ -710,6 +844,58 @@ mod tests {
                 Some(true)
             );
             doc["snapshots"].as_object_mut().unwrap().remove(&selected);
+        }
+    }
+
+    #[test]
+    fn a_qualified_directory_only_accepts_compatible_legacy_releases() {
+        let local = LocalConsumer {
+            base: ".",
+            path: "lib",
+            qualified_file: Some("file:lib"),
+        };
+        let relative = "workspace:../lib";
+        let spec = CatalogSpecifier::configured(relative, None);
+        assert!(!local.fits(spec, &json!({"specifier":relative})));
+        assert!(local.fits(spec, &json!({"specifier":relative,"version":"1.0.0"})));
+        for (range, version, fits) in [
+            ("1", "1", true),
+            ("2", "1", false),
+            ("*", "file:other", false),
+        ] {
+            let spec = format!("workspace:lib@{range}");
+            let interpreted = CatalogSpecifier::configured(&spec, None);
+            let entry = json!({"specifier":spec,"version":version});
+            assert_eq!(local.fits(interpreted, &entry), fits);
+        }
+        for spec in ["workspace:lib@^1", "npm:lib@^1"] {
+            let interpreted = CatalogSpecifier::configured(spec, None);
+            for (header, fits) in [("1.0.0", true), ("2.0.0", false), ("file:other", false)] {
+                let entry = json!({"specifier":spec,"version":header});
+                assert_eq!(local.fits(interpreted, &entry), fits);
+            }
+        }
+    }
+
+    #[test]
+    fn one_local_consumer_cannot_rewrite_a_shared_registry_header() {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"catalog":{"lib":"^1"}}),
+            &"12.31.0".parse().unwrap(),
+        )
+        .unwrap();
+        for (first, second) in [("link:lib", "1.0.0"), ("1.0.0", "link:../lib")] {
+            let mut doc = json!({
+                "catalogs":{"default":{"lib":{"specifier":"^1","version":"1.0.0"}}},
+                "importers":{
+                    ".":{"dependencies":{"lib":{"specifier":"catalog:","version":first}}},
+                    "app":{"dependencies":{"lib":{"specifier":"catalog:","version":second}}},
+                    "lib":{}
+                }
+            });
+            let original = doc.clone();
+            record_linked_catalogs(&mut doc, &config, Some(&original));
+            assert_eq!(doc, original);
         }
     }
 

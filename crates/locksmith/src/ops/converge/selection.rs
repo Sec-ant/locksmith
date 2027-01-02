@@ -467,13 +467,6 @@ pub(super) fn choose(
             previous.project().expect("source"),
             options.configuration,
         )?;
-        if let Some(times) = resolve::metadata::publication_times(
-            project,
-            [base, installed.project().expect("installed project")],
-            options.configuration,
-        ) {
-            project["time"] = times;
-        }
         result.validate_with_config(options.configuration)?;
     }
     Ok((result, selections))

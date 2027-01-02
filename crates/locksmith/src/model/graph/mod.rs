@@ -43,6 +43,20 @@ impl<'cfg> From<Option<&'cfg crate::WorkspaceConfig>> for Policy<'cfg> {
     }
 }
 
+/// A compact pin can still have a target after a variant is lost. Keep the
+/// original request when the reader had to fall back to a different binding.
+#[derive(Debug)]
+pub(crate) struct CompactReference {
+    pub(crate) section: &'static str,
+    pub(crate) id: String,
+    pub(crate) group: &'static str,
+    pub(crate) name: String,
+    pub(crate) selector: Option<Value>,
+    pub(crate) sole_variant: bool,
+    pub(crate) inherited_from: Option<(&'static str, String)>,
+    pub(crate) rank: Option<(std::cmp::Reverse<usize>, usize)>,
+}
+
 // A v13 declaration can coexist with an ordinary fallback of the same name.
 // The role belongs to the selected instance, even when it has no bindings.
 #[derive(Clone, Copy)]
@@ -103,17 +117,24 @@ impl DependencyClosure {
 
 pub(crate) use schema::{linked_importer, section, snapshot_key};
 
-/// A missing snapshot has no index entry to disambiguate a full registry alias.
+/// A surviving package record can attest a full alias even when the
+/// snapshot is missing. Existing snapshot spellings always take precedence.
 pub(crate) fn repair_snapshot_key(
     name: &str,
-    reference: &str,
-    snapshots: Option<&Map<String, Value>>,
-) -> String {
-    let key = snapshot_key(name, reference, snapshots);
-    if !snapshots.is_some_and(|m| m.contains_key(&key))
-        && crate::RegistryRequest::manifest(reference).is_some()
+    reference: pin::SnapshotLocator<'_>,
+    doc: &Value,
+) -> pin::SnapshotKey<String> {
+    let snapshots = section(doc, "snapshots");
+    let key = schema::typed_snapshot_key(name, reference, snapshots);
+    if snapshots.is_some_and(|m| m.contains_key(key.as_str())) {
+        return key;
+    }
+    let full = pin::SnapshotKey::from_record(reference.as_str());
+    if crate::RegistryRequest::manifest(reference.as_str()).is_some()
+        || (doc["packages"].get(full.package().as_str()).is_some()
+            && doc["packages"].get(key.package().as_str()).is_none())
     {
-        reference.to_owned()
+        full.to_owned()
     } else {
         key
     }
@@ -262,6 +283,19 @@ fn differs_only_in(a: &Value, b: &Value, field: &str) -> bool {
 }
 
 pub(crate) const SNAPSHOT_GROUPS: [&str; 2] = ["dependencies", "optionalDependencies"];
+
+/// Repair can reuse an importer pin after a dependency moves between groups.
+pub(crate) fn prior_importer_pin<'a>(
+    importer: &'a Value,
+    group: &str,
+    name: &str,
+) -> Option<&'a Value> {
+    importer[group].get(name).or_else(|| {
+        schema::DEPENDENCY_GROUPS
+            .into_iter()
+            .find_map(|g| importer[g].get(name))
+    })
+}
 
 pub(crate) fn dependency<'a>(body: &'a Value, name: &str) -> Option<(&'static str, &'a str)> {
     SNAPSHOT_GROUPS
@@ -794,10 +828,10 @@ impl<'a> Traversal<'a> {
         issues: &mut Vec<ValidationIssue>,
     ) {
         if !self.follow(name, reference) {
-            issues.push(issue(
+            issues.push(ValidationIssue::missing_snapshot_reference(
                 kind,
-                &[section, from, name],
-                format!("missing snapshot {}", self.named),
+                [section, from, name],
+                &self.named,
             ));
         }
     }
@@ -933,10 +967,15 @@ fn check_catalogs(
                 None => entry.and_then(|v| v["specifier"].as_str()),
             };
             let pin = dependency["version"].as_str();
-            let fits = if let Some(path) = pin.and_then(|v| v.strip_prefix("link:")) {
-                links.contains_target(key, path)
-                    && match (spec, entry) {
-                        (Some(spec), Some(entry)) => catalog::link_entry_fits(spec, entry, config),
+            let interpreted = spec
+                .zip(pin)
+                .map(|(s, v)| catalog::CatalogSpecifier::with_pin(s, v, config));
+            let fits = if let Some(local) =
+                pin.and_then(|v| catalog::local_consumer(document, key, name, v, interpreted))
+            {
+                links.contains_target(local.base, local.path)
+                    && match (interpreted, entry) {
+                        (Some(spec), Some(entry)) => local.fits(spec, entry),
                         (Some(_), None) => true,
                         // pnpm 12.0–12.5 omitted catalog records used only by local links.
                         (None, None) => config.is_none(),
@@ -1122,10 +1161,10 @@ fn check_references(
                 return;
             };
             if schema::resolve_snapshot_record(name, locator, snapshots, &mut named).is_none() {
-                issues.push(issue(
+                issues.push(ValidationIssue::missing_snapshot_reference(
                     kind,
-                    &[source, key, name],
-                    format!("missing snapshot {named}"),
+                    [source, key, name],
+                    &named,
                 ));
             }
         },

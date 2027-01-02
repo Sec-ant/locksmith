@@ -28,10 +28,11 @@ impl PeerReconcile {
 /// Plan peer-binding updates after importer provider changes. Returns `None`
 /// when no witnessed peer change is required.
 pub(super) fn plan(
-    doc: &Value,
+    scope: &graph::ScopedGraph<'_>,
     evidence: &Evidence<'_>,
     restored: &graph::PeerSelections,
 ) -> Result<Option<PeerReconcile>, LockfileError> {
+    let doc = scope.document();
     let before = evidence.lock.project().expect("parsed project");
     let root_peers = evidence
         .context
@@ -40,8 +41,12 @@ pub(super) fn plan(
         .workspace_root_peers;
     let inherited_scope_unchanged =
         !root_peers || doc["importers"]["."] == before["importers"]["."];
+    let snapshots = graph::section(doc, "snapshots");
+    let mut roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut scratch = String::new();
     let mut changes = Vec::new();
-    for (id, importer) in graph::section(doc, "importers").into_iter().flatten() {
+    for id in &scope.closure().importers {
+        let importer = &doc["importers"][id];
         if inherited_scope_unchanged && importer == &before["importers"][id] {
             continue;
         }
@@ -52,33 +57,33 @@ pub(super) fn plan(
             .filter(|name| current.get(*name) != old.get(*name))
             .cloned()
             .collect();
-        if !changed.is_empty() {
-            changes.push((id.clone(), current, changed));
+        if changed.is_empty() {
+            continue;
         }
-    }
-    if changes.is_empty() {
-        return Ok(None);
-    }
-    let snapshots = graph::section(doc, "snapshots");
-    let mut roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (id, _, changed) in &changes {
+        // Resolve each current edge once in its checked scope. Only the
+        // corresponding donor pin can provide a replacement identity.
+        let mut instances = Vec::new();
         for group in schema::DEPENDENCY_GROUPS {
-            for (name, dep) in graph::section(&doc["importers"][id], group)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(reference) = dep["version"]
-                    .as_str()
-                    .filter(|version| !version.starts_with("link:"))
-                {
-                    let key = graph::snapshot_key(name, reference, snapshots);
-                    roots
-                        .entry(key)
-                        .or_default()
-                        .extend(changed.iter().cloned());
-                }
+            for (name, dep) in graph::section(importer, group).into_iter().flatten() {
+                let Some(locator) = pin::ImporterReference::from_record(dep)
+                    .and_then(pin::ImporterReference::snapshot)
+                else {
+                    continue;
+                };
+                let (key, _) =
+                    schema::resolve_snapshot_record(name, locator, snapshots, &mut scratch)
+                        .expect("checked importer scope");
+                roots
+                    .entry(key.into_str().to_owned())
+                    .or_default()
+                    .extend(changed.iter().cloned());
+                instances.push((group, name, locator, key));
             }
         }
+        changes.push((id, current, instances));
+    }
+    if roots.is_empty() {
+        return Ok(None);
     }
     let affected = affected_instances(
         doc,
@@ -95,50 +100,40 @@ pub(super) fn plan(
     let snapshots = snapshots.expect("project snapshots");
 
     let mut resolved = None;
-    let donor_lock = evidence.resolved_lock(doc, &mut resolved)?;
-    let donor = donor_lock.project().expect("resolved project");
+    let source = evidence.resolved(doc, &mut resolved)?;
+    let donor = source.document();
     let donor_snapshots = graph::section(donor, "snapshots").expect("resolved snapshots");
     let mut importer_edits = Vec::new();
-    for (id, current, _) in &changes {
-        for group in schema::DEPENDENCY_GROUPS {
-            for (name, dep) in graph::section(&doc["importers"][id], group)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(reference) = dep["version"]
-                    .as_str()
-                    .filter(|version| !version.starts_with("link:"))
-                {
-                    let key = graph::snapshot_key(name, reference, Some(snapshots));
-                    if let Some(names) = affected.get(&key) {
-                        let candidate = donor["importers"][id][group][name]["version"]
-                            .as_str()
-                            .expect("resolved importer dependency");
-                        let other = peer::importer_providers(&donor["importers"], id, root_peers);
-                        let mut checked = names.clone();
-                        checked.extend(peer_names(doc, &key));
-                        // patchcov: coverage ignore reason="the contextual resolver selects the same final providers for the retained release"
-                        if pin::package_key(candidate) != pin::package_key(reference)
-                            || checked
-                                .iter()
-                                .any(|name| other.get(name) != current.get(name))
-                        {
-                            return Err(missing(
-                                &["importers", id, group, name],
-                                "no witnessed instance for the retained peer providers",
-                            ));
-                        }
-                        // patchcov: coverage end
-                        if candidate != reference {
-                            importer_edits.push((
-                                id.clone(),
-                                group,
-                                name.clone(),
-                                candidate.to_owned(),
-                            ));
-                        }
-                    }
-                }
+    let mut pending = VecDeque::new();
+    for (id, current, instances) in changes {
+        let other = std::cell::OnceCell::new();
+        for (group, name, locator, key) in instances {
+            let Some(names) = affected.get(key.as_str()) else {
+                continue;
+            };
+            let providers =
+                other.get_or_init(|| peer::importer_providers(&donor["importers"], id, root_peers));
+            let mut checked = names.clone();
+            checked.extend(peer_names(doc, key.as_str()));
+            let Some((instance, reference)) = source
+                .pin(id, group, name)?
+                .instance_of(key.package())
+                .filter(|_| {
+                    checked
+                        .iter()
+                        .all(|name| providers.get(name) == current.get(name))
+                })
+            else {
+                // patchcov: coverage ignore reason="the contextual resolver selects the same final providers for the retained release"
+                return Err(missing(
+                    &["importers", id, group, name],
+                    "no witnessed instance for the retained peer providers",
+                ));
+                // patchcov: coverage end
+            };
+            if reference != locator.as_str() {
+                pending.push_back(instance.into_str().to_owned());
+                importer_edits.push((id.clone(), group, name.clone(), reference.to_owned()));
             }
         }
     }
@@ -146,7 +141,7 @@ pub(super) fn plan(
     // Under `dedupePeers`, flattened identities intentionally collapse nested
     // peer contexts into one snapshot record. The resolver selects a single
     // body per identity (as pnpm does), so adopt its witnessed body globally.
-    let donor_selections = donor_lock.peer_selections(DocumentKind::Project);
+    let donor_selections = source.lockfile().peer_selections(DocumentKind::Project);
     let lock_selections = evidence.lock.peer_selections(DocumentKind::Project);
     let current_selection = |key: &str| {
         restored
@@ -175,12 +170,8 @@ pub(super) fn plan(
     // Follow references introduced by updated importer pins, bodies, and
     // selections. New peer instances are copied from the resolver's witness
     // graph together with any changed v13 peer selections.
-    let mut seeds: Vec<String> = updates.keys().chain(selections.keys()).cloned().collect();
-    for (_, _, name, version) in &importer_edits {
-        seeds.push(graph::snapshot_key(name, version, Some(donor_snapshots)));
-    }
+    pending.extend(updates.keys().chain(selections.keys()).cloned());
     let mut visited = HashSet::new();
-    let mut pending: VecDeque<String> = seeds.into_iter().collect();
     while let Some(key) = pending.pop_front() {
         if !visited.insert(key.clone()) {
             continue;

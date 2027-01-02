@@ -1260,19 +1260,33 @@ impl Lockfile {
         }
     }
 
+    pub(crate) fn restore_compact_project(&mut self) -> Result<(), LockfileError> {
+        let policy = self.patch_policy();
+        let doc = self
+            .documents
+            .get_mut(&DocumentKind::Project)
+            .expect("repaired project");
+        self.bindings
+            .repair_project(Arc::make_mut(doc), &self.sources[0], policy)
+    }
+
+    pub(crate) fn unresolved_project_edges(&self) -> &[graph::CompactReference] {
+        self.sources[0].unresolved_project_edges()
+    }
+
     pub(crate) fn parse_for_repair(
         text: &str,
         reference: Option<&Value>,
         version: Option<&node_semver::Version>,
     ) -> Result<Self, LockfileError> {
-        let error = match Self::parse_for_pnpm(text, version) {
+        let error = match Self::read(text.into(), version, SourceRole::Repair) {
             Err(error @ LockfileError::Parse(_)) => error,
             result => return result,
         };
         let Some(output) = edit::strip_duplicates(text, reference)? else {
             return Err(error);
         };
-        Self::parse_for_pnpm(output, version)
+        Self::read(output, version, SourceRole::Repair)
     }
 
     pub(crate) fn edit_project(&self, after: &Value) -> Result<Self, LockfileError> {
@@ -1299,7 +1313,7 @@ impl Lockfile {
 }
 
 impl WorkspaceConfig {
-    /// Whether convergence needs to reconcile the installed bootstrap graph and patch records.
+    /// Whether convergence needs to reconcile the installed bootstrap graph or lockfile format.
     #[must_use]
     pub fn requires_bootstrap_reconciliation(
         &self,

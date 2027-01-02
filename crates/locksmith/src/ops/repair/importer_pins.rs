@@ -2,7 +2,7 @@
 use super::Evidence;
 use crate::{
     LockfileError, Value, WorkspaceConfig, model::catalog, model::error::missing, model::graph,
-    model::manifest, model::pin, model::schema, resolve,
+    model::manifest, model::pin, model::schema, model::workspace_links::RecordedImporter, resolve,
 };
 use serde_json::{Map, json};
 use std::{
@@ -15,13 +15,14 @@ pub(super) type TarballPins = BTreeMap<(String, String), Vec<(String, &'static s
 pub(super) fn repair<'a>(
     doc: &'a Value,
     resolved_metadata: &resolve::metadata::ResolvedMetadata<'_>,
-    evidence: &Evidence<'_>,
+    evidence: &mut Evidence<'_>,
     effective_manifests: bool,
     tarball_pins: &mut TarballPins,
 ) -> Result<Cow<'a, Value>, LockfileError> {
     let context = evidence.context;
     let metadata = &resolved_metadata.document;
     let mut result = Cow::Borrowed(doc);
+    let mut files = Cow::Borrowed(doc);
     let mut donor = None;
     let mut used_catalogs = BTreeSet::new();
     let links = crate::model::workspace_links::WorkspaceLinks::new(
@@ -61,25 +62,8 @@ pub(super) fn repair<'a>(
             return Err(missing(&["importers", id], "expected an importer mapping"));
         }
         let mut desired = manifest::declarations(manifest, &overrides, id)?;
-        manifest::account_for_platforms(
-            &mut desired,
-            context.configuration,
-            id,
-            &[doc],
-            context.registry,
-            &links,
-        );
-        let meta = manifest::dependencies_meta(id, manifest, old, &desired, &overrides)?;
         let mut next = Cow::Borrowed(old);
         for group in schema::DEPENDENCY_GROUPS {
-            for key in graph::section(old, group)
-                .into_iter()
-                .flat_map(|m| m.keys())
-            {
-                if desired.get(key.as_str()).is_none_or(|(g, _)| *g != group) {
-                    graph::remove_from_section(next.to_mut(), group, key);
-                }
-            }
             if old.get(group).is_some_and(|g| !g.is_object()) {
                 return Err(missing(
                     &["importers", id, group],
@@ -87,43 +71,59 @@ pub(super) fn repair<'a>(
                 ));
             }
         }
-        for (name, (group, spec)) in desired {
-            let catalog = schema::catalog_name(&spec);
-            let range = match catalog {
-                Some(catalog) => context
-                    .configuration
-                    .catalog_specifier(name, &spec)
-                    .ok_or_else(|| {
-                        missing(
-                            &["catalogs", catalog, name],
-                            "final workspace has no declaration",
-                        )
-                    })?,
-                None => &spec,
+        let recorded = RecordedImporter::new(doc, id);
+        let mut omitted = Vec::new();
+        for (&name, &(group, ref spec)) in &desired {
+            let declaration = links.classify(id, name, spec)?;
+            let Some(source) = declaration.platform_evidence(group, &[doc], context.registry)
+            else {
+                omitted.push(name);
+                continue;
             };
-            let prior = old[group].get(name).or_else(|| {
-                schema::DEPENDENCY_GROUPS
-                    .into_iter()
-                    .find_map(|g| old[g].get(name))
-            });
-            let prior_link = prior
-                .and_then(|dep| dep["version"].as_str())
-                .is_some_and(|pin| pin.starts_with("link:"));
-            let workspace_link = if prior_link {
-                let source = links.link_evidence(id, group, name, &spec, &[doc], context.registry);
-                links.resolve(name, &spec, id, manifest, source)?
+            let catalog = declaration.catalog();
+            let range = declaration.effective();
+            let prior = graph::prior_importer_pin(old, group, name);
+            let mut recovered;
+            let prior = if let Some(dep) = prior
+                && schema::is_v13(doc)
+                && spec.starts_with("workspace:")
+                && dep["version"].as_str() == Some(spec.as_ref())
+            {
+                recovered = dep.clone();
+                recovered["version"] = evidence
+                    .injected_reference(doc, &declaration, group)?
+                    .into();
+                Some(&recovered)
+            } else {
+                prior
+            };
+            let pin = prior.and_then(|dep| dep["version"].as_str());
+            let mut file_check = Ok(());
+            let file = if let Some(v) = pin
+                && !context.parents.is_empty()
+                && pin::file_pin(name, v).is_some()
+            {
+                file_check = evidence.supply_file(&mut files, name, v);
+                Some(RecordedImporter::new(&files, id))
+            } else {
+                None
+            };
+            let workspace_link = if pin.is_some_and(|v| v.starts_with("link:")) {
+                declaration.resolve(group, source, [doc])?.into_link()
             } else {
                 None
             };
             let tarball = catalog.is_some() && catalog::is_tarball_url(range);
             // Carry the validated catalog header version with the retained
             // reference. Link and tarball headers have separate semantics.
-            let retained = prior.and_then(|dep| dep["version"].as_str()).and_then(|v| {
-                if let Some((link, _)) = &workspace_link {
-                    return crate::model::workspace_links::same_link_pin(link, v).then_some((v, v));
-                }
-                if (spec.starts_with("workspace:") || catalog.is_some()) && v.starts_with("link:") {
-                    return None;
+            let retained = prior.and_then(|dep| {
+                let v = dep["version"].as_str()?;
+                if let Some(accepted) = declaration.accepts_local_pin(
+                    file.as_ref().unwrap_or(&recorded),
+                    dep,
+                    workspace_link.as_ref().map(|(link, _)| link.as_str()),
+                ) {
+                    return accepted.then_some((v, v));
                 }
                 if let Some(catalog) = catalog.filter(|_| tarball) {
                     return metadata["catalogs"][catalog][name]["version"]
@@ -134,17 +134,17 @@ pub(super) fn repair<'a>(
                         })
                         .map(|version| (v, version));
                 }
-                let recorded = prior.and_then(|d| d["specifier"].as_str());
+                let recorded = dep["specifier"].as_str();
                 if let Some(catalog) = catalog {
                     resolved_metadata
                         .catalog(catalog, name)
                         .expect("configured catalog")
-                        .retained_version(name, &spec, v, recorded, context.configuration)
+                        .retained_version(&files, name, spec, v, recorded, context.configuration)
                         .map(|version| (v, version))
                 } else {
                     pin::retains_declared_release(
                         name,
-                        &spec,
+                        spec,
                         range,
                         v,
                         recorded,
@@ -153,58 +153,85 @@ pub(super) fn repair<'a>(
                     .then_some((v, v))
                 }
             });
-            if let Some(catalog) = catalog {
-                used_catalogs.insert((catalog.to_owned(), name.to_owned()));
-                update_catalog(
-                    &mut result,
-                    resolved_metadata,
-                    context,
-                    catalog,
-                    name,
-                    range,
-                    retained.map(|(_, version)| version),
-                    workspace_link.as_ref(),
-                )?;
-            }
+            let header = retained.map(|(_, version)| version);
             let retained = retained.map(|(reference, _)| reference);
-            let dangling = retained.filter(|pin| pin.contains('(')).is_some_and(|pin| {
-                let key = graph::repair_snapshot_key(name, pin, graph::section(doc, "snapshots"));
-                doc["packages"].get(pin::package_key(&key)).is_some()
-                    && doc["snapshots"].get(&key).is_none()
-                    && context.parents.iter().flatten().all(|(lock, _)| {
-                        lock.project()
-                            .and_then(|p| p["snapshots"].get(&key))
-                            .is_none()
-                    })
-            });
-            let version = match retained {
-                Some(v) if !dangling => v,
-                prior => {
-                    let candidate = evidence.resolved(doc, &mut donor)?["importers"][id][group]
-                        [name]["version"]
-                        .as_str()
-                        .ok_or_else(|| {
-                            missing(
-                                &["importers", id, group, name],
-                                "no resolved dependency for the final declaration",
-                            )
-                        })?;
-                    if prior.is_some_and(|v| pin::package_key(v) != pin::package_key(candidate)) {
+            let dangling = retained
+                .filter(|pin| pin.contains('('))
+                .and_then(pin::SnapshotLocator::from_raw)
+                .map(|pin| graph::repair_snapshot_key(name, pin, &files))
+                .filter(|key| {
+                    files["packages"].get(key.package().as_str()).is_some()
+                        && files["snapshots"].get(key.as_str()).is_none()
+                        && context.parents.iter().flatten().all(|(lock, _)| {
+                            lock.project()
+                                .and_then(|p| p["snapshots"].get(key.as_str()))
+                                .is_none()
+                        })
+                });
+            let (source, version) = match retained {
+                Some(v) if dangling.is_none() => (files.as_ref(), v),
+                _ => {
+                    // A contextual solve can replace a stale file. If that
+                    // fallback is unavailable, report the actual conflict.
+                    if !evidence.can_resolve() {
+                        file_check?;
+                    }
+                    let source = evidence.resolved(doc, &mut donor)?;
+                    let selected = source.pin(id, group, name)?;
+                    if let Some(old) = dangling
+                        && selected.instance_of(old.package()).is_none()
+                    {
                         return Err(missing(
                             &["importers", id, group, name],
                             "no peer instance for the retained release",
                         ));
                     }
-                    candidate
+                    evidence.select_root(name, selected)?;
+                    (source.document(), *selected.reference())
                 }
             };
+            if let Some(catalog) = catalog {
+                used_catalogs.insert((catalog.to_owned(), name.to_owned()));
+                let specifier = resolved_metadata
+                    .catalog(catalog, name)
+                    .expect("configured catalog");
+                // Native writers recorded directory headers before frozen
+                // installs began checking them. Preserve this evidence on
+                // every runner, including a legacy member release.
+                if let Some(local) =
+                    catalog::local_consumer(source, id, name, version, Some(specifier))
+                    && (context
+                        .configuration
+                        .runner_semantics()
+                        .checks_catalog_link()
+                        || !version.starts_with("link:"))
+                {
+                    // A retained local consumer needs no new header.
+                    let current = result["catalogs"][catalog].get(name);
+                    if current.map_or(retained.is_none(), |entry| !local.fits(specifier, entry)) {
+                        result.to_mut()["catalogs"][catalog][name] =
+                            json!({"specifier":range, "version":local.version(range)});
+                    }
+                } else {
+                    update_catalog(
+                        &mut result,
+                        resolved_metadata,
+                        context,
+                        catalog,
+                        name,
+                        range,
+                        header,
+                        workspace_link.as_ref(),
+                    )?;
+                }
+            }
             if let Some(catalog) = catalog.filter(|_| tarball && !version.starts_with("link:")) {
                 tarball_pins
                     .entry((catalog.into(), name.into()))
                     .or_default()
                     .push((id.clone(), group));
             }
-            if old[group][name]["specifier"].as_str() != Some(&spec)
+            if old[group][name]["specifier"].as_str() != Some(spec.as_ref())
                 || old[group][name]["version"].as_str() != Some(version)
             {
                 let mut dep = prior.cloned().unwrap_or_else(|| json!({}));
@@ -219,6 +246,20 @@ pub(super) fn repair<'a>(
                 next.to_mut()[group][name] = dep;
             }
         }
+        for name in omitted {
+            desired.remove(name);
+        }
+        for group in schema::DEPENDENCY_GROUPS {
+            for key in graph::section(old, group)
+                .into_iter()
+                .flat_map(|m| m.keys())
+            {
+                if desired.get(key.as_str()).is_none_or(|(g, _)| *g != group) {
+                    graph::remove_from_section(next.to_mut(), group, key);
+                }
+            }
+        }
+        let meta = manifest::dependencies_meta(id, manifest, old, &desired, &overrides)?;
         for (key, value) in [
             (
                 "dependenciesMeta",
@@ -415,8 +456,14 @@ pub(super) fn restore_catalog_releases(
             continue;
         };
         let spec = metadata.catalog(slot, name).expect("configured catalog");
-        let mut releases = consumers.iter().filter_map(|(_, _, dep)| {
-            spec.shared_registry_release(name, dep["version"].as_str().expect("repaired importer"))
+        let mut releases = consumers.iter().filter_map(|(id, _, dep)| {
+            let pin = dep["version"].as_str().expect("repaired importer");
+            if config.runner_semantics().checks_catalog_link()
+                && let Some(local) = catalog::local_consumer(result, id, name, pin, Some(spec))
+            {
+                return Some(local.version(spec.declared()));
+            }
+            spec.shared_registry_release(name, pin)
         });
         let Some(release) = releases.next() else {
             continue;
@@ -424,7 +471,7 @@ pub(super) fn restore_catalog_releases(
         if releases.any(|other| other != release) {
             return Err(missing(
                 &["catalogs", slot, name],
-                "importers select different registry releases",
+                "importers require different catalog versions",
             ));
         }
         if entry["version"] != release {

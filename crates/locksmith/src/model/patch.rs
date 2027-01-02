@@ -702,3 +702,38 @@ pub(crate) fn matches_workspace(
             && (matches(crate::PatchEncoding::Md5Base32WithPath)?
                 || matches(crate::PatchEncoding::Sha256)?))
 }
+
+/// Pruning can drop selectors only when every installed package still
+/// selects the same patch under both sets of rules.
+pub(crate) fn removed_unused(
+    before: &crate::WorkspaceConfig,
+    after: &crate::WorkspaceConfig,
+    base: &Value,
+    installed: &Value,
+) -> bool {
+    let Some(old) = before.patches.as_ref() else {
+        return false;
+    };
+    let kept = after.patches.as_ref();
+    if !after.runner_semantics().prunes_unused_rules()
+        || old.len() <= kept.map_or(0, BTreeMap::len)
+        || !kept
+            .into_iter()
+            .flatten()
+            .all(|(key, path)| old.get(key) == Some(path))
+    {
+        return false;
+    }
+    let previous = index(base, Some(before));
+    let current = index(installed, Some(after));
+    schema::section(installed, "packages")
+        .into_iter()
+        .flatten()
+        .all(|(key, _)| {
+            matches!(
+                (desired_hash_with_index(key, base, [installed; 4], &previous),
+                 desired_hash_with_index(key, installed, [installed; 4], &current)),
+                (Ok(a), Ok(b)) if a == b
+            )
+        })
+}

@@ -1,7 +1,10 @@
 //! Keep an explicitly changed direct dependency and an independently reachable ordinary
 //! reader on their witnessed native instance. Only an effective override or a verified
 //! publication can authorize a changed ordinary range.
-use super::{ExposedDependency, KnownDependencyRole, PublicationProjectionCache, instance};
+use super::{
+    ExposedDependency, KnownDependencyRole, PublicationProjectionCache, instance,
+    shared::reader_children::named_publications,
+};
 use crate::{
     DocumentKind, Lockfile, LockfileError, Value, WorkspaceConfig,
     model::{catalog, graph, manifest::Overrides, patch, pin, schema},
@@ -116,13 +119,6 @@ struct Proposal<'a> {
     native_root: Option<&'a str>,
 }
 
-fn named(doc: &Value, key: &str, name: &str) -> bool {
-    let release = pin::package_key(key);
-    pin::package_parts(release).is_some_and(|(actual, _)| actual == name)
-        && crate::RegistryRequest::manifest(release).is_some()
-        && doc["packages"][release]["resolution"]["integrity"].is_string()
-        && patch::hash_in_key(key).is_none()
-}
 fn upgrades<'a>(
     docs: [&'a Value; 3],
     before: &WorkspaceConfig,
@@ -159,8 +155,7 @@ fn upgrades<'a>(
                     continue;
                 };
                 if pin::package_key(prior) == pin::package_key(installed)
-                    || !named(docs[0], prior, name)
-                    || !named(docs[1], installed, name)
+                    || !named_publications([docs[0], docs[1]], name, [prior, installed])
                     || instance(docs[2], name, new_pin) != Some(installed)
                     || !baseline_record["specifier"].as_str().is_some_and(|s| {
                         catalog::accepts_pin_from(name, s, old_pin, docs[0], docs[0], before)
@@ -316,8 +311,11 @@ impl<'a> Evidence<'a, '_> {
         };
         if baseline_target == native_target
             || selected_target != baseline_target
-            || !named(baseline, baseline_target, name)
-            || !named(installed, native_target, name)
+            || !named_publications(
+                [baseline, installed],
+                name,
+                [baseline_target, native_target],
+            )
             || !self.rules[1].same_applicable_rules(&self.rules[0], name, owner, version)
         {
             return Ok(false);

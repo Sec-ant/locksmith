@@ -2,6 +2,7 @@ use super::{Dispute, PeerReconcileFailure, ProviderChoice};
 use crate::{
     Value,
     model::{graph, pin, schema},
+    resolve::AlignedOwner,
 };
 use std::{
     cell::OnceCell,
@@ -139,9 +140,9 @@ fn resolve<'a>(
 type Instances<'a> = [&'a str; 3];
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum Owner<'a, const N: usize = 3> {
+enum Owner<'a> {
     Importer(&'a str),
-    Snapshot([&'a str; N]),
+    Snapshot(Instances<'a>),
 }
 
 /// Each node identifies the snapshots reached along the same importer path in
@@ -155,10 +156,12 @@ pub(super) struct RootUses<'a> {
 impl<'a> RootUses<'a> {
     pub(super) fn new(docs: [&'a Value; 3]) -> Self {
         let mut paths = Self::default();
-        alignment::visit(docs, None, |owner, keys| {
+        alignment::visit(docs, None, |owner, _, keys| {
             match owner {
-                Owner::Importer(id) => paths.importers.entry(keys).or_default().push(id),
-                Owner::Snapshot(parent) => paths.parents.entry(keys).or_default().push(parent),
+                AlignedOwner::Importer(id, _) => paths.importers.entry(keys).or_default().push(id),
+                AlignedOwner::Snapshot(parent) => {
+                    paths.parents.entry(keys).or_default().push(parent)
+                }
             }
             true
         });

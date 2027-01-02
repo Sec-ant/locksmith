@@ -1172,6 +1172,29 @@ fn only_matching_resolution_platforms_can_explain_an_omitted_project_optional() 
 }
 
 #[test]
+fn unused_patch_pruning_is_versioned_and_keeps_the_patch_path() {
+    for patches in [
+        json!({"rules":{"lib@1":"lib.patch"}, "unused":"prune"}),
+        json!({"lib@1":{"path":"lib.patch","unused":"prune"}}),
+    ] {
+        let raw = json!({"patchedDependencies":patches});
+        let settings =
+            |v: &str| locksmith::WorkspaceConfig::from_pnpm_version(&raw, &v.parse().unwrap());
+        assert!(settings("12.30.1").is_err());
+        for config in [
+            settings("12.31.0"),
+            locksmith::WorkspaceConfig::from_pnpm(&raw),
+        ] {
+            assert_eq!(config.unwrap().patches.unwrap()["lib@1"], "lib.patch");
+        }
+    }
+    let flat = json!({"patchedDependencies":{"unused":"prune"}});
+    let config =
+        locksmith::WorkspaceConfig::from_pnpm_version(&flat, &"12.30.1".parse().unwrap()).unwrap();
+    assert_eq!(config.patches.unwrap()["unused"], "prune");
+}
+
+#[test]
 fn pnpm_12_30_checks_patch_identifiers_and_detailed_entries() {
     let settings = |version: &str, patches| {
         locksmith::WorkspaceConfig::from_pnpm_version(

@@ -199,20 +199,15 @@ impl Directory<'_> {
         // pnpm's directory_deps/children.rs combines the local flag and
         // the global setting with OR, even for an explicit local false.
         let injected = self.manifest["dependenciesMeta"][name]["injected"] == true;
-        let workspace_file = injected || config.resolution.inject_workspace_packages;
+        let workspace_file = super::injected(name, self.manifest, config);
         let check_mode = !self.pins_only && config.runner_semantics().checks_directory_injection();
         if let Some(request) = spec.strip_prefix("workspace:") {
             if check_mode && workspace_file == version.starts_with("link:") {
                 return Ok(false);
             }
-            return Ok(workspace.workspace_pin_matches(
-                self.document,
-                self.id,
-                name,
-                request.trim(),
-                version,
-                ".",
-            ));
+            let base = workspace.links.declaration_base(self.id, specifier);
+            let request = super::LocalRequest::workspace(config, base, name, request.trim());
+            return Ok(workspace.workspace_pin_matches(self.document, name, request, version, "."));
         }
         // Declarations start in the package; snapshot locators start at the lockfile.
         let link = version.strip_prefix("link:");
@@ -290,7 +285,8 @@ impl Directory<'_> {
                 return Ok(false);
             }
             let id = workspace.directory_project(path);
-            return workspace.range_link_matches(&id, target, if tag { "*" } else { range });
+            let request = super::MemberRequest::new(config, target, if tag { "*" } else { range });
+            return workspace.range_link_matches(&id, request);
         }
         if tag {
             return Ok((self.pins_only || recorded == Some(specifier))

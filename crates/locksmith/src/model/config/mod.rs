@@ -288,7 +288,7 @@ impl WorkspaceConfig {
                 "grouped catalog and override settings require pnpm 12.24 or newer".into(),
             ));
         }
-        let mut config = Self::from_pnpm(value)?;
+        let mut config = Self::decode_pnpm(value, semantics)?;
         if semantics.native_resolver() {
             config.normalize_native_extensions();
         }
@@ -375,6 +375,10 @@ impl WorkspaceConfig {
     /// # Errors
     /// Returns an error when a recognized setting has an invalid type or declaration.
     pub fn from_pnpm(value: &Value) -> Result<Self, LockfileError> {
+        Self::decode_pnpm(value, RunnerSemantics::for_version(None))
+    }
+
+    fn decode_pnpm(value: &Value, runner: RunnerSemantics<'_>) -> Result<Self, LockfileError> {
         if !value.is_object() {
             return Err(LockfileError::InvalidDocument(
                 "pnpm configuration must be an object".into(),
@@ -534,8 +538,17 @@ impl WorkspaceConfig {
             pnpm_version: None,
             pm_on_fail: decode(value, "pmOnFail")?,
             linked_peer_encoding: LinkedPeerEncoding::default(),
-            patches: patch_paths(value)?,
-            patch_encoding: PatchEncoding::default(),
+            patches: patch_paths(value, runner)?,
+            // Structured declarations came after pnpm dropped the path from
+            // patch records. This also identifies the encoding without a pin.
+            patch_encoding: if value["patchedDependencies"]
+                .as_object()
+                .is_some_and(|entries| entries.values().any(Value::is_object))
+            {
+                PatchEncoding::Sha256
+            } else {
+                PatchEncoding::default()
+            },
             extension_checksum: None,
         })
     }
@@ -626,13 +639,19 @@ fn resolution_platform(entry: &str) -> Result<String, LockfileError> {
 
 // The lock records patch hashes. Installation and advisory metadata
 // belong to pnpm, but the project must still supply every patch path.
-fn patch_paths(value: &Value) -> Result<Option<BTreeMap<String, String>>, LockfileError> {
+fn patch_paths(
+    value: &Value,
+    runner: RunnerSemantics<'_>,
+) -> Result<Option<BTreeMap<String, String>>, LockfileError> {
     let Some(group) = value.get("patchedDependencies").filter(|g| !g.is_null()) else {
         return Ok(None);
     };
     let invalid =
         || LockfileError::InvalidDocument("invalid pnpm configuration patchedDependencies".into());
-    let valid_policy = |v: &Value| matches!(v.as_str(), Some("error" | "warn" | "ignore"));
+    let valid_policy = |v: &Value| {
+        matches!(v.as_str(), Some("error" | "warn" | "ignore"))
+            || v == "prune" && runner.prunes_unused_rules()
+    };
     let entries = if let Some(rules) = group.get("rules").and_then(Value::as_object) {
         if !group
             .as_object()

@@ -9,16 +9,41 @@ use std::{
 
 type Manifest = Result<Option<Value>, LockfileError>;
 
+pub(crate) enum WorkingTarget {
+    OutsideWorkspace,
+    Missing,
+    Directory,
+    Package(Value),
+}
+
+fn invalid_manifest(id: &str) -> LockfileError {
+    LockfileError::InvalidDocument(format!("no usable linked package manifest at {id:?}"))
+}
+
 pub(crate) fn working(
     canonical_root: &Path,
     boundary: &Path,
     config: &WorkspaceConfig,
     id: &str,
 ) -> Manifest {
+    match working_target(canonical_root, boundary, config, id)? {
+        WorkingTarget::Missing => Ok(None),
+        WorkingTarget::OutsideWorkspace | WorkingTarget::Directory => Err(invalid_manifest(id)),
+        WorkingTarget::Package(manifest) => Ok(Some(manifest)),
+    }
+}
+
+/// Keep the boundary decision separate from missing or malformed manifests.
+/// Permission cleanup can use an alias without opening an external package.
+pub(crate) fn working_target(
+    canonical_root: &Path,
+    boundary: &Path,
+    config: &WorkspaceConfig,
+    id: &str,
+) -> Result<WorkingTarget, LockfileError> {
     let directory = canonical_root.join(id);
     let io = |e| LockfileError::WorkspaceInput(format!("{}: {e}", directory.display()));
-    let invalid =
-        || LockfileError::InvalidDocument(format!("no usable linked package manifest at {id:?}"));
+    let invalid = || invalid_manifest(id);
     let canonical = |path: &Path| {
         path.canonicalize().map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
@@ -44,7 +69,7 @@ pub(crate) fn working(
         .as_ref()
         .is_some_and(|path| !path.starts_with(boundary))
     {
-        return Err(invalid());
+        return Ok(WorkingTarget::OutsideWorkspace);
     }
     let exists = |path: &Path| match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -64,11 +89,11 @@ pub(crate) fn working(
             directory.as_path()
         };
         if !canonical(existing)?.starts_with(boundary) {
-            return Err(invalid());
+            return Ok(WorkingTarget::OutsideWorkspace);
         }
     }
     if missing {
-        return Ok(None);
+        return Ok(WorkingTarget::Missing);
     }
     for name in workspace::MANIFEST_NAMES {
         let path = directory.join(name);
@@ -83,10 +108,10 @@ pub(crate) fn working(
             .map_err(io)?
             .ok_or_else(invalid)?;
         return workspace::parse_manifest(name, &contents)
-            .map(Some)
+            .map(WorkingTarget::Package)
             .map_err(|_| invalid());
     }
-    Err(invalid())
+    Ok(WorkingTarget::Directory)
 }
 
 pub(crate) fn tracked(

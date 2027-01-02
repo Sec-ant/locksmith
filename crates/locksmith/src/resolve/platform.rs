@@ -26,7 +26,7 @@ impl Requirements<'_> {
 
 /// Final workspace manifests and the Node ranges inherited by their projects.
 pub(crate) struct WorkspaceProjects<'a> {
-    pub(super) manifests: HashMap<&'a str, &'a Value>,
+    manifests: HashMap<&'a str, &'a Value>,
     node_ranges: HashMap<&'a str, &'a str>,
 }
 
@@ -48,6 +48,10 @@ impl<'a> WorkspaceProjects<'a> {
                 })
                 .collect(),
         }
+    }
+
+    pub(crate) fn manifest(&self, id: &str) -> Option<&'a Value> {
+        self.manifests.get(id).copied()
     }
 
     pub(crate) fn admits(

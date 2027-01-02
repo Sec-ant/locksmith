@@ -58,6 +58,8 @@ impl Instances {
                     peers.push(provider.as_str());
                 } else if let Some(path) = raw.strip_prefix("link:") {
                     peers.link(name, path);
+                } else if self.repairing && !flat && peer.get("with").is_some() {
+                    peers.push(selector_key(name, peer, limit));
                 } else if pin::package_parts(raw).is_some() {
                     peers.push(raw);
                 } else {
@@ -69,4 +71,23 @@ impl Instances {
         }
         Ok(keys)
     }
+}
+
+// Only the selected fields are known before the parents are supplied.
+// Use them to distinguish consumers, never to look up a missing record.
+// The wire edge stays unresolved. Repair verifies the complete binding
+// against its witnesses and rekeys the graph with actual provider keys.
+fn selector_key(name: &str, peer: &Value, limit: u64) -> String {
+    let raw = version(peer).expect("validated peer selector");
+    let mut key = if pin::package_parts(raw).is_some() {
+        raw.to_owned()
+    } else {
+        format!("{name}@{raw}")
+    };
+    let mut peers = pin::V13Peers::default();
+    for (alias, binding) in entries(peer, "with") {
+        peers.push(selector_key(alias, binding, limit));
+    }
+    peers.append_to(&mut key, limit);
+    key
 }

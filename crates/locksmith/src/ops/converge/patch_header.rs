@@ -1,4 +1,4 @@
-//! A verified change in pnpm's patch record format leaves the patched artifacts unchanged.
+//! Verify patch header changes against the selected artifacts and final files.
 use super::{ChangeSet, ConvergeOptions, installed};
 use crate::{
     Lockfile, LockfileError, Value, WorkspaceConfig,
@@ -6,6 +6,30 @@ use crate::{
     resolve::ordinary::{checked_roots, direct_readers::MissingDeclaration},
 };
 use std::collections::BTreeMap;
+
+/// Compare resolution settings after a verified removal without rewriting
+/// the baseline graph. Its patched snapshots still identify distinct artifacts.
+pub(super) fn pruned_baseline(
+    baseline: &Lockfile,
+    installed: &Lockfile,
+    options: ConvergeOptions<'_>,
+) -> Result<Option<WorkspaceConfig>, LockfileError> {
+    if let Some((before, after)) = options.baseline_configuration.zip(options.configuration)
+        && let Some((base, native)) = baseline.project().zip(installed.project())
+        && patch::removed_unused(before, after, base, native)
+        && patch::matches_workspace(native, after, options.patches.unwrap_or(&BTreeMap::new()))?
+    {
+        let mut comparable = before.clone();
+        comparable.patches.clone_from(&after.patches);
+        // With no runner pin, deleting the last structured rule removes
+        // the encoding hint, even when flat paths remain.
+        if after.pnpm_version.is_none() {
+            comparable.patch_encoding = after.patch_encoding;
+        }
+        return Ok(Some(comparable));
+    }
+    Ok(None)
+}
 
 pub(super) fn equivalent(
     baseline: &Value,

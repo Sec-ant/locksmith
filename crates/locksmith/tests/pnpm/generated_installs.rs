@@ -1,6 +1,11 @@
-use super::{assert_success, cfg};
+use super::{
+    assert_success, cfg, frozen, offline, read_lock, record_recovery::assert_record_recovery,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use locksmith::{ConvergeOptions, FormatOptions, Lockfile, ManifestChange, converge};
+use locksmith::{
+    ConvergeOptions, FormatOptions, Lockfile, ManifestChange, RepairContext, Value,
+    WorkspaceConfig, converge,
+};
 use proptest::prelude::*;
 use serde_json::json;
 use sha2::{Digest, Sha512};
@@ -374,29 +379,68 @@ pub(super) fn native_install(dir: &Path, store: &Path, registry: &str, frozen: b
     Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap()
 }
 
-fn prepare(dir: &Path, case: PeerEdit, host: u8, pin_leaf: bool, registry: &str) {
-    fs::create_dir_all(dir).unwrap();
+fn peer_settings(case: PeerEdit, host: u8, registry: &str) -> Value {
     let mut config = case.configuration(host);
     config["packages"] = json!(["apps/*"]);
     config["registry"] = registry.into();
     config["minimumReleaseAge"] = 0.into();
-    for (name, mut manifest) in case.manifests() {
-        if name == "." {
-            // pnpm 9 reads overrides from the root manifest.
-            manifest["pnpm"]["overrides"] = config["overrides"].clone();
-        }
-        if pin_leaf {
+    config
+}
+
+// pnpm 12.19 introduced v13 alongside v9. Newer major versions default to v13.
+pub(super) fn compact_settings(mut settings: Value) -> Option<Value> {
+    let version = super::pnpm_version();
+    if version.major() != 12 || version.minor() < 19 {
+        return None;
+    }
+    settings["lockfile"] = json!({"format":"v13"});
+    Some(settings)
+}
+
+fn prepare(dir: &Path, case: PeerEdit, config: &Value, pin_leaf: bool) {
+    let mut manifests = case.manifests();
+    if super::pnpm_version().major() == 9 {
+        // pnpm 9 reads overrides from the root manifest.
+        manifests.get_mut(".").unwrap()["pnpm"]["overrides"] = config["overrides"].clone();
+    }
+    if pin_leaf {
+        for manifest in manifests.values_mut() {
             manifest["dependencies"]["leaf"] = "1.0.0".into();
         }
+    }
+    write_workspace(dir, &manifests, config);
+}
+
+pub(super) fn write_workspace(dir: &Path, manifests: &BTreeMap<String, Value>, config: &Value) {
+    fs::create_dir_all(dir).unwrap();
+    for (name, manifest) in manifests {
         let path = dir.join(name);
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("package.json"), manifest.to_string()).unwrap();
     }
     fs::write(
         dir.join("pnpm-workspace.yaml"),
-        serde_saphyr::to_string(&config).unwrap(),
+        serde_saphyr::to_string(config).unwrap(),
     )
     .unwrap();
+}
+
+pub(super) fn recover_native(
+    parent: &Lockfile,
+    manifests: &BTreeMap<String, Value>,
+    configuration: &WorkspaceConfig,
+) -> Lockfile {
+    assert_record_recovery(
+        parent,
+        &RepairContext {
+            manifests,
+            configuration,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    )
 }
 
 fn compare(case: PeerEdit) {
@@ -405,12 +449,14 @@ fn compare(case: PeerEdit) {
         let baseline = tmp.path().join("base");
         let installed = tmp.path().join("candidate");
         let store = tmp.path().join("store");
-        prepare(&baseline, case, case.before, true, registry);
+        let initial = peer_settings(case, case.before, registry);
+        let settings = peer_settings(case, case.after, registry);
+        prepare(&baseline, case, &initial, true);
         native_install(&baseline, &store, registry, false);
-        prepare(&baseline, case, case.before, false, registry);
+        prepare(&baseline, case, &initial, false);
         let base = native_install(&baseline, &store, registry, false);
         case.assert_bindings(base.project().unwrap(), case.before, "1.0.0");
-        prepare(&installed, case, case.after, false, registry);
+        prepare(&installed, case, &settings, false);
         let candidate = native_install(&installed, &store, registry, false);
         case.assert_bindings(candidate.project().unwrap(), case.after, "1.2.0");
 
@@ -438,19 +484,20 @@ fn compare(case: PeerEdit) {
         .unwrap();
         case.assert_bindings(out.project().unwrap(), case.after, "1.0.0");
         case.assert_peer_instances(candidate.project().unwrap(), out.project().unwrap());
-        let lock = out.to_yaml(FormatOptions::default()).unwrap();
+        let recovered = recover_native(&candidate, &manifests, &after);
         // A separate workspace starts without candidate node_modules links.
-        // Only the converged lock and shared store can determine its peer graph.
-        let frozen = tmp.path().join("frozen");
-        prepare(&frozen, case, case.after, false, registry);
-        fs::write(frozen.join("pnpm-lock.yaml"), &lock).unwrap();
-        native_install(&frozen, &store, registry, true);
-        // Ask Node which providers the installed consumer actually resolves.
-        let observed = Command::new("node")
-            .current_dir(&frozen)
-            .args([
-                "-e",
-                r#"
+        let verify = |dir: &str, result: &Lockfile, leaf: &str, config: &Value| {
+            let lock = result.to_yaml(FormatOptions::default()).unwrap();
+            let frozen = tmp.path().join(dir);
+            prepare(&frozen, case, config, false);
+            fs::write(frozen.join("pnpm-lock.yaml"), &lock).unwrap();
+            native_install(&frozen, &store, registry, true);
+            // Ask Node which providers the installed consumer actually resolves.
+            let observed = Command::new("node")
+                .current_dir(&frozen)
+                .args([
+                    "-e",
+                    r#"
             const { createRequire } = require('node:module');
             const { resolve } = require('node:path');
             const paths = process.argv.slice(1).map(id => {
@@ -461,24 +508,37 @@ fn compare(case: PeerEdit) {
             });
             console.log(JSON.stringify(paths));
         "#,
-            ])
-            .args(manifests.keys())
-            .output()
-            .unwrap();
-        assert!(
-            observed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&observed.stderr)
-        );
-        let installed_pins: Vec<[String; 2]> = serde_json::from_slice(&observed.stdout).unwrap();
-        assert_eq!(
-            installed_pins,
-            vec![[peers::version(case.after), "1.0.0".to_owned()]; manifests.len()]
-        );
-        assert_eq!(
-            fs::read_to_string(frozen.join("pnpm-lock.yaml")).unwrap(),
-            lock
-        );
+                ])
+                .args(manifests.keys())
+                .output()
+                .unwrap();
+            assert!(
+                observed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&observed.stderr)
+            );
+            let installed_pins: Vec<[String; 2]> =
+                serde_json::from_slice(&observed.stdout).unwrap();
+            assert_eq!(
+                installed_pins,
+                vec![[peers::version(case.after), leaf.to_owned()]; manifests.len()]
+            );
+            assert_eq!(
+                fs::read_to_string(frozen.join("pnpm-lock.yaml")).unwrap(),
+                lock
+            );
+        };
+        verify("frozen", &out, "1.0.0", &settings);
+        verify("recovered", &recovered, "1.2.0", &settings);
+        if let Some(compact) = compact_settings(settings) {
+            let dir = tmp.path().join("compact");
+            prepare(&dir, case, &compact, false);
+            let native = native_install(&dir, &store, registry, false);
+            assert_eq!(native.project().unwrap()["lockfileVersion"], "13.0");
+            case.assert_bindings(native.project().unwrap(), case.after, "1.2.0");
+            let recovered = recover_native(&native, &manifests, &cfg(&compact));
+            verify("v13", &recovered, "1.2.0", &compact);
+        }
     });
 }
 
@@ -491,5 +551,158 @@ proptest! {
         optional in any::<bool>(), direct in any::<bool>(), catalog in any::<bool>()
     ) {
         compare(PeerEdit {workspaces, before, after: (before + delta) % 3, optional, direct, catalog});
+    }
+}
+
+fn recover_injected_workspaces(
+    settings: Value,
+    manifests: &BTreeMap<String, Value>,
+    path: &[&str],
+) -> impl Iterator<Item = Lockfile> {
+    let compact = compact_settings(settings.clone());
+    std::iter::once(settings).chain(compact).map(move |raw| {
+        let lock = recover_injected_workspace(&raw, manifests, path);
+        let compact = raw["lockfile"]["format"] == "v13" || super::pnpm_version().major() >= 13;
+        let expected = if compact { "13.0" } else { "9.0" };
+        assert_eq!(lock.project().unwrap()["lockfileVersion"], expected);
+        lock
+    })
+}
+
+fn recover_injected_workspace(
+    raw: &Value,
+    manifests: &BTreeMap<String, Value>,
+    path: &[&str],
+) -> Lockfile {
+    let tmp = tempfile::tempdir().unwrap();
+    let prepare = |folder: &str| {
+        let dir = tmp.path().join(folder);
+        write_workspace(&dir, manifests, raw);
+        if super::pnpm_version().major() == 9 {
+            fs::write(
+                dir.join(".npmrc"),
+                "dedupe-injected-deps=false\nlink-workspace-packages=true\n",
+            )
+            .unwrap();
+        }
+        dir
+    };
+    let original = prepare("native");
+    offline(
+        &original,
+        &["install", "--lockfile-only", "--no-frozen-lockfile"],
+    );
+    let native = read_lock(&original);
+    let recovered = recover_native(&native, manifests, &cfg(raw));
+    let dir = prepare("frozen");
+    assert!(frozen(&dir, &recovered).documents_equal(&native));
+    let installed = Command::new("node")
+        .current_dir(dir.join("app"))
+        .args([
+            "-e",
+            r#"
+            const { createRequire } = require('node:module');
+            let file = require.resolve('./package.json');
+            for (const name of process.argv.slice(1))
+                file = createRequire(file).resolve(name + '/package.json');
+            console.log(JSON.stringify(require(file)));
+            "#,
+        ])
+        .args(path)
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&installed.stdout).unwrap(),
+        manifests["lib"]
+    );
+    native
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and Node"]
+fn injected_workspace_record_recovery() {
+    let runner = super::pnpm_version();
+    let mut cases = vec![
+        ("lib", "workspace:^1", "1.0.0"),
+        ("lib", "^1", "1.0.0"),
+        ("alias", "workspace:lib@^1", "1.0.0"),
+        ("alias", "npm:lib@^1", "1.0.0"),
+    ];
+    if locksmith::RunnerSemantics::for_version(Some(runner)).nonsemver_workspace_links(true) {
+        cases.push(("alias", "workspace:lib@1", "1"));
+    }
+    for (name, spec, version) in cases {
+        for catalog in [false, true] {
+            // pnpm 9 and 10 reject workspace: declarations in catalogs.
+            if catalog && runner.major() < 11 && spec.starts_with("workspace:") {
+                continue;
+            }
+            let mut raw = json!({
+                "packages":["app", "lib"], "linkWorkspacePackages":true, "dedupeInjectedDeps":false
+            });
+            let declared = if catalog {
+                raw["catalog"][name] = spec.into();
+                "catalog:"
+            } else {
+                spec
+            };
+            let manifests = BTreeMap::from([
+                (".".into(), json!({"name":"root","private":true})),
+                ("lib".into(), json!({"name":"lib","version":version})),
+                (
+                    "app".into(),
+                    json!({"name":"app","dependencies":{name:declared},
+                        "dependenciesMeta":{name:{"injected":true}}}),
+                ),
+            ]);
+            for native in recover_injected_workspaces(raw, &manifests, &[name]) {
+                assert!(
+                    native.project().unwrap()["snapshots"]
+                        .get("lib@file:lib")
+                        .is_some(),
+                    "{name}@{spec}, catalog={catalog}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and Node"]
+fn injected_workspace_record_recovery_with_a_transitive_alias() {
+    // Both the bridge importer and its injected snapshot refer to the same
+    // missing lib. The bridge sorts first, before lib has been restored.
+    let raw = json!({
+        "packages":["app","bridge","lib"], "linkWorkspacePackages":true, "dedupeInjectedDeps":false
+    });
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"name":"root","private":true})),
+        ("lib".into(), json!({"name":"lib","version":"1.0.0"})),
+        (
+            "bridge".into(),
+            json!({"name":"bridge","version":"1.0.0","dependencies":{"choice":"workspace:lib@1"},
+                "dependenciesMeta":{"choice":{"injected":true}}}),
+        ),
+        (
+            "app".into(),
+            json!({"name":"app","dependencies":{"bridge":"workspace:*"},
+                "dependenciesMeta":{"bridge":{"injected":true}}}),
+        ),
+    ]);
+    for native in recover_injected_workspaces(raw, &manifests, &["bridge", "choice"]) {
+        let doc = native.project().unwrap();
+        assert_eq!(
+            doc["importers"]["bridge"]["dependencies"]["choice"]["version"],
+            "lib@file:lib"
+        );
+        assert_eq!(
+            doc["snapshots"]["bridge@file:bridge"]["dependencies"]["choice"],
+            "lib@file:lib"
+        );
     }
 }

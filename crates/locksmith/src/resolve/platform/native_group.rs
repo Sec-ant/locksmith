@@ -266,8 +266,7 @@ fn retained_pin(
                 if old == key {
                     if entry != fresh
                         || !projects
-                            .manifests
-                            .get(id.as_str())
+                            .manifest(id)
                             .is_some_and(|m| m[field].get(alias).is_some())
                     {
                         return false;
@@ -424,7 +423,7 @@ fn project_requirements<'a>(
             continue;
         }
         let record = doc["importers"].get(&project)?;
-        let manifest = projects.manifests.get(project.as_str())?;
+        let manifest = projects.manifest(&project)?;
         if manifest["engines"]
             .get("node")
             .is_some_and(|v| !v.is_string())

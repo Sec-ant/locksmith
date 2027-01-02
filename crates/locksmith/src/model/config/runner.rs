@@ -221,6 +221,15 @@ impl<'a> RunnerSemantics<'a> {
         self.major(11) && self.at_least((11, 21, 0))
     }
 
+    /// Frozen installs began checking direct ranges in 10.15.0. The
+    /// exception for a prerelease under `*` arrived in pnpm/pnpm#17595.
+    /// Aliases and catalogs keep their own non-range specifiers.
+    pub(crate) fn accepts_wildcard_prerelease(self, specifier: &str) -> bool {
+        specifier != "*"
+            || !self.at_least((10, 15, 0))
+            || self.backported((11, 28, 11), (12, 18, 0))
+    }
+
     /// npm range shorthand in npm: specifiers (11.1).
     pub fn npm_range_shorthand(self) -> bool {
         self.modern_or_unknown((11, 1, 0))
@@ -255,6 +264,12 @@ impl<'a> RunnerSemantics<'a> {
         } else {
             self.backported((11, 22, 0), (12, 26, 0))
         }
+    }
+
+    /// pnpm 12.26 compares a linked consumer's original declaration with
+    /// the catalog version, even for aliases and workspace shorthands.
+    pub(crate) fn checks_catalog_link(self) -> bool {
+        self.at_least((12, 26, 0))
     }
 
     /// pnpm 12.30 expands a catalog wildcard to one override per package.
@@ -441,6 +456,12 @@ impl<'a> RunnerSemantics<'a> {
         self.major(12) && self.at_least((12, 30, 0))
     }
 
+    /// A grouped or per-patch unused policy can request removal from pnpm 12.31.
+    /// An unpinned workspace can declare this policy explicitly.
+    pub fn prunes_unused_rules(self) -> bool {
+        self.version.is_none() || self.major(12) && self.at_least((12, 31, 0))
+    }
+
     /// Encoding of patch records.
     pub fn patch_encoding(self) -> PatchEncoding {
         use node_semver::Identifier::{AlphaNumeric, Numeric};
@@ -488,6 +509,11 @@ impl<'a> RunnerSemantics<'a> {
         self.version.is_none() || self.major_at_least(10)
     }
 
+    /// pnpm #16457 fixed missing dependenciesMeta on link-only projects.
+    pub(crate) fn may_omit_link_only_metadata(self) -> bool {
+        self.before((11, 28, 4))
+    }
+
     /// Whether lock settings record missing peer types.
     pub fn records_missing_peer_types(self) -> bool {
         self.version.is_none() || self.major_at_least(12)
@@ -524,6 +550,12 @@ impl<'a> RunnerSemantics<'a> {
     /// Default minimum publication age, in minutes.
     pub fn default_minimum_release_age(self) -> u64 {
         if self.major_at_least(11) { 1440 } else { 0 }
+    }
+
+    /// pnpm 12.8.2 ranks earlier releases in the target major (including
+    /// prereleases) before moving a filtered `latest` to a lower major.
+    pub fn prefers_same_major_tag_fallback(self) -> bool {
+        self.major(12) && self.at_least((12, 8, 2))
     }
 
     /// Whether a fixed reference timestamp is available (12.23).

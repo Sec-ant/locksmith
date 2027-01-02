@@ -147,7 +147,12 @@ pub(super) fn document_kind(
                 catalog_policy = recorded;
             }
         }
-        super::v13::decode(value, patch_policy, catalog_policy)?
+        super::v13::decode(
+            value,
+            patch_policy,
+            catalog_policy,
+            role == SourceRole::Repair,
+        )?
     } else if version.as_str() == Some("9.0") || version.as_f64() == Some(9.0) {
         // Compare one semantic value while keeping the spelling in the source layout.
         value.insert("lockfileVersion".into(), Value::String("9.0".into()));

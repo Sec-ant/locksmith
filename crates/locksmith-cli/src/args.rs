@@ -279,7 +279,7 @@ pub struct ConvergeArgs {
     #[arg(long, value_enum, default_value = "installed")]
     pub strategy: Selection,
 
-    /// Preserve a direct update even when the old pin still fits (repeatable)
+    /// Keep a direct pin and transitive version updates below it (repeatable)
     #[arg(long, value_name = "IMPORTER:DEPENDENCY", value_parser = installed_edge, allow_hyphen_values = true)]
     pub keep_installed: Vec<(String, String)>,
 

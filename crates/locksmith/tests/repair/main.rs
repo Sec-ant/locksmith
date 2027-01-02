@@ -1,4 +1,5 @@
 mod generated_recovery;
+mod injected_compact;
 mod parent_and_registry_evidence;
 mod peer_and_patch_recovery;
 mod pinned_declarations;

@@ -6,16 +6,17 @@ use super::{
 };
 use crate::{
     DependencyRange, DependencyVersion, RegistryMetadata, Value, WorkspaceConfig,
-    model::{graph, manifest, patch, pin, schema},
+    model::{graph, graph::impact::Site, manifest, patch, pin, schema},
     resolve::published::{ExposedDependency, KnownDependencyRole, PublicationProjectionCache},
 };
 
 pub(super) struct Evidence<'a> {
     config: &'a WorkspaceConfig,
-    pub(super) manifests: BTreeMap<&'a str, &'a Value>,
+    pub(super) projects: &'a crate::resolve::WorkspaceProjects<'a>,
     docs: [&'a Value; 3],
     pub(super) required: BTreeMap<Vec<String>, (Vec<String>, String)>,
     labels: BTreeMap<(&'a str, &'a str), &'a Selection>,
+    updates: &'a super::super::updates::Reasons<'a>,
     pub(super) keep: &'a BTreeSet<(String, String)>,
     registry: Option<&'a RegistryMetadata>,
     rules: manifest::Overrides<'a>,
@@ -51,17 +52,15 @@ impl<'a> Evidence<'a> {
         inputs: ChangeSet<'a>,
         options: ConvergeOptions<'a>,
         selections: &'a [Selection],
+        updates: &'a super::super::updates::Reasons<'a>,
     ) -> Self {
         Self {
             docs,
             required: Default::default(),
             config,
-            manifests: inputs
-                .manifests
-                .iter()
-                .filter_map(|m| Some((m.importer, m.after?)))
-                .collect(),
+            projects: inputs.projects,
             keep: inputs.keep_installed,
+            updates,
             registry: options.registry,
             rules: manifest::Overrides::new(docs[2], config),
             publications: PublicationProjectionCache::with_patches(
@@ -166,6 +165,8 @@ impl<'a> Evidence<'a> {
                 DecisionKind::Choice,
                 "An explicit request preserves the installed target.",
             )
+        } else if let Some(reason) = self.updates.get(&(Site::Importer(id), name)) {
+            ConvergeDecision::new(field, values, DecisionKind::Choice, reason.description())
         } else if let Some(selection) = self.labels.get(&(id, name)) {
             let kind = if selection.alternatives.len() > 1 {
                 DecisionKind::Choice
@@ -235,6 +236,12 @@ impl<'a> Evidence<'a> {
         let release = pin::package_key(key);
         let peer = entries.iter().flatten().any(|edge| edge.peer);
         let name = path.last().expect("snapshot dependency");
+        if values[1] == values[2]
+            && values[0] != values[2]
+            && let Some(&reason) = self.updates.get(&(Site::Snapshot(key), name))
+        {
+            return ConvergeDecision::new(path, values, reason.kind(), reason.description());
+        }
         let mut reused =
             "Reused the baseline target in the accepted dependency closure.".to_owned();
         let mut unknown =

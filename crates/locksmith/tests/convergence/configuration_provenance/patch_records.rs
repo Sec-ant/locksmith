@@ -31,6 +31,246 @@ fn input(patch: &str, sibling: &str) -> Lockfile {
 }
 
 #[test]
+fn pruning_an_unused_patch_preserves_the_installed_release_in_an_unchanged_range() {
+    let runner = "12.31.0".parse().unwrap();
+    let before = WorkspaceConfig::from_pnpm_version(
+        &json!({"patchedDependencies":{"unused":"prune","rules":{"lib@1.0.0":"lib.patch"}}}),
+        &runner,
+    )
+    .unwrap();
+    let after = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+    let hash = format!("{:x}", Sha256::digest(PREVIOUS_PATCH.as_bytes()));
+    let make = |release: &str, pin: &str| {
+        json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{
+                ".":{"dependencies":{"tool":{"specifier":"1.0.0","version":"1.0.0"}}},
+                "app":{"dependencies":{"lib":{"specifier":"^1.0.0","version":pin}}}
+            },
+            "packages":{
+                "tool@1.0.0":{"resolution":{"integrity":"sha512-tool"}},
+                format!("lib@{release}"):{"resolution":{"integrity":format!("sha512-lib-{release}")}}
+            },
+            "snapshots":{"tool@1.0.0":{},format!("lib@{pin}"):{}}
+        })
+    };
+    let mut baseline = make("1.0.0", &format!("1.0.0(patch_hash={hash})"));
+    baseline["patchedDependencies"] = json!({"lib@1.0.0":hash});
+    let baseline = parse(baseline);
+    let installed = parse(make("1.1.0", "1.1.0"));
+    let app = json!({"dependencies":{"lib":"^1.0.0"}});
+    let root = json!({"dependencies":{"tool":"1.0.0"}});
+    let manifests = [change("app", &app, &app), change(".", &root, &root)];
+    // The root importer is identical across both lockfiles. Its manifest is optional.
+    assert!(!before.requires_bootstrap_reconciliation(&after, &baseline, &installed));
+    for changes in [&manifests[..], &manifests[..1], &manifests[..0]] {
+        let result = converge(
+            &baseline,
+            &installed,
+            changes,
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&after),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result.project().unwrap()["importers"]["app"]["dependencies"]["lib"]["version"],
+            "1.1.0"
+        );
+        assert!(result.documents_equal(&installed), "{:?}", result.project());
+    }
+    // With a simultaneous runner migration the solver must still refuse
+    // to reintroduce a release which needed the deleted patch.
+    let next = WorkspaceConfig::from_pnpm_version(&json!({}), &"12.31.1".parse().unwrap()).unwrap();
+    let migrate = |base| {
+        converge(
+            base,
+            &installed,
+            &manifests,
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&next),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(migrate(&baseline).documents_equal(&installed));
+
+    // If the old rule was already unused, its removal must not prevent
+    // reuse of a different, unpatched release of the same package.
+    let mut unused = make("1.0.1", "1.0.1");
+    unused["patchedDependencies"] = json!({"lib@1.0.0":hash});
+    let expected = parse(make("1.0.1", "1.0.1"));
+    assert!(migrate(&parse(unused)).documents_equal(&expected));
+}
+
+#[test]
+fn pruning_a_transitive_patch_preserves_an_independent_baseline_pin() {
+    let runner = "12.31.0".parse().unwrap();
+    let before = WorkspaceConfig::from_pnpm_version(
+        &json!({"patchedDependencies":{"tool@1.0.0":{"path":"tool.patch","unused":"prune"}}}),
+        &runner,
+    )
+    .unwrap();
+    let after = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+    let baseline = input(PREVIOUS_PATCH, "1.0.0");
+    let upgraded = |sibling| {
+        let mut doc = input(PREVIOUS_PATCH, sibling).project().unwrap().clone();
+        doc.as_object_mut().unwrap().remove("patchedDependencies");
+        doc["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tool@1.0.0");
+        doc["packages"]["tool@1.1.0"] = json!({"resolution":{"integrity":"sha512-next"}});
+        doc["snapshots"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| !k.starts_with("tool@"));
+        doc["snapshots"]["tool@1.1.0"] = json!({"optional":true});
+        doc["snapshots"]["wrapper@1.0.0"]["optionalDependencies"]["tool"] = json!("1.1.0");
+        parse(doc)
+    };
+    let candidate = upgraded("1.0.1");
+    let expected = upgraded("1.0.0");
+    let result = converge(
+        &baseline,
+        &candidate,
+        &[],
+        ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&after),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.documents_equal(&expected), "{:?}", result.project());
+    let next = WorkspaceConfig::from_pnpm_version(&json!({}), &"12.31.1".parse().unwrap()).unwrap();
+    let manifest = json!({"dependencies":{"wrapper":"1.0.0","sibling":"^1"}});
+    let migrated = converge(
+        &baseline,
+        &candidate,
+        &[change(".", &manifest, &manifest)],
+        ConvergeOptions {
+            baseline_configuration: Some(&before),
+            configuration: Some(&next),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        migrated.documents_equal(&expected),
+        "{:?}",
+        migrated.project()
+    );
+}
+
+#[test]
+fn pruning_an_unrelated_patch_does_not_undo_a_transitive_update() {
+    let runner = "12.31.0".parse().unwrap();
+    let before = WorkspaceConfig::from_pnpm_version(
+        &json!({"patchedDependencies":{"unused":"prune","rules":{"absent@1.0.0":"old.patch"}}}),
+        &runner,
+    )
+    .unwrap();
+    let after = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+    let graph = |leaf: &str| {
+        json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{"wrapper":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{
+                "wrapper@1.0.0":{"resolution":{"integrity":"sha512-wrapper"}},
+                format!("leaf@{leaf}"):{"resolution":{"integrity":format!("sha512-{leaf}")}}
+            },
+            "snapshots":{"wrapper@1.0.0":{"dependencies":{"leaf":leaf}},format!("leaf@{leaf}"):{}}
+        })
+    };
+    let installed = parse(graph("1.1.0"));
+    let manifest = json!({"dependencies":{"wrapper":"1.0.0"}});
+    for (config, prune) in [(&after, false), (&before, true)] {
+        let mut old = graph("1.0.0");
+        if prune {
+            old["patchedDependencies"] =
+                json!({"absent@1.0.0":format!("{:x}", Sha256::digest(PREVIOUS_PATCH.as_bytes()))});
+        }
+        let baseline = parse(old);
+        let options = ConvergeOptions {
+            baseline_configuration: Some(config),
+            configuration: Some(&after),
+            ..Default::default()
+        };
+        let changes = [change(".", &manifest, &manifest)];
+        let result = converge(&baseline, &installed, &changes, options).unwrap();
+        assert!(
+            result.documents_equal(&installed),
+            "prune={prune}: {:?}",
+            result.project()
+        );
+    }
+}
+
+#[test]
+fn unused_pruning_cannot_drop_replace_or_add_an_active_patch() {
+    let runner = "12.31.0".parse().unwrap();
+    let config = |value| WorkspaceConfig::from_pnpm_version(&value, &runner).unwrap();
+    let enabled = config(
+        json!({"patchedDependencies":{"unused":"prune","rules":{"tool@1.0.0":"tool.patch"}}}),
+    );
+    let other = config(
+        json!({"patchedDependencies":{"unused":"prune","rules":{"tool@1.0.0":"new.patch"}}}),
+    );
+    let absent = config(json!({}));
+    let patched = input(PREVIOUS_PATCH, "1.0.0");
+    let mut unpatched = patched.project().unwrap().clone();
+    unpatched
+        .as_object_mut()
+        .unwrap()
+        .remove("patchedDependencies");
+    unpatched["snapshots"]["wrapper@1.0.0"]["optionalDependencies"]["tool"] = "1.0.0".into();
+    unpatched["snapshots"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| !key.starts_with("tool@"));
+    unpatched["snapshots"]["tool@1.0.0"] = json!({"optional":true});
+    let unpatched = parse(unpatched);
+    let manifest = json!({"dependencies":{"wrapper":"1.0.0","sibling":"^1"}});
+    let changes = [change(".", &manifest, &manifest)];
+    let contents = BTreeMap::from([
+        ("tool.patch".to_string(), PREVIOUS_PATCH.to_string()),
+        ("new.patch".to_string(), CURRENT_PATCH.to_string()),
+    ]);
+    let changed = input(CURRENT_PATCH, "1.0.0");
+    for (a, b, old, new) in [
+        (&patched, &unpatched, &enabled, &absent),
+        (&unpatched, &patched, &absent, &enabled),
+        (&patched, &changed, &enabled, &other),
+    ] {
+        let result = converge(
+            a,
+            b,
+            &changes,
+            ConvergeOptions {
+                baseline_configuration: Some(old),
+                configuration: Some(new),
+                patches: Some(&contents),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(locksmith::LockfileError::ResolutionRequired { .. })
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn a_patch_file_selects_its_correct_record_and_keeps_an_independent_baseline_pin() {
     let config = WorkspaceConfig::from_pnpm_version(
         &json!({"patchedDependencies":{"tool@1.0.0":"patches/tool.patch"}}),

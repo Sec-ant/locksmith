@@ -1,7 +1,7 @@
 use super::{Packument, Registry};
 use crate::status::Result;
 use jiff::Timestamp;
-use locksmith::{DependencyRange, DependencyVersion};
+use locksmith::{DependencyRange, DependencyVersion, RunnerSemantics};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -78,12 +78,42 @@ impl Exclusions {
     }
 }
 
+impl Packument {
+    fn publish_time(&self, version: &str) -> Option<&Value> {
+        self.time
+            .get(version)
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    }
+}
+
+/// Keep the registry key associated with the version used for ranking.
+struct Candidate<'p> {
+    raw: &'p str,
+    parsed: DependencyVersion,
+}
+
+impl<'p> Candidate<'p> {
+    fn parse(
+        raw: &'p str,
+        runner: RunnerSemantics<'_>,
+        range: Option<&DependencyRange>,
+    ) -> Option<Self> {
+        let parsed = DependencyVersion::parse(raw, runner)?;
+        range
+            .is_none_or(|r| r.matches(&parsed))
+            .then_some(Self { raw, parsed })
+    }
+}
+
 impl Registry {
-    fn old_enough(&self, doc: &Packument, version: &str) -> Result<bool> {
+    fn old_enough(&self, doc: &Packument, candidate: &Candidate<'_>) -> Result<bool> {
+        let version = candidate.raw;
         if self.min_age == 0 || self.age_exclusions.matches(&doc.name, version)? {
             return Ok(true);
         }
-        let published = match doc.time.get(version) {
+        let published = match doc.publish_time(version) {
+            // Decide whether an undated release is allowed only if it wins.
+            None => return Ok(true),
             Some(Value::String(date)) => date.parse::<Timestamp>()?,
             Some(Value::Number(num)) => {
                 let raw = num
@@ -95,11 +125,8 @@ impl Registry {
                     Timestamp::from_second(raw)?
                 }
             }
-            _ => {
-                if self.settings.config["minimumReleaseAgeIgnoreMissingTime"] == true {
-                    return Ok(true);
-                }
-                return Err(format!("missing publish time for {}@{version}", doc.name).into());
+            Some(_) => {
+                return Err(format!("invalid publish time for {}@{version}", doc.name).into());
             }
         };
         let seconds = i64::try_from(self.min_age.saturating_mul(60)).unwrap_or(i64::MAX);
@@ -109,11 +136,59 @@ impl Registry {
             .is_ok_and(|cutoff| published <= cutoff))
     }
 
+    /// Repoint an eligible tag removed by minimumReleaseAge. Only `latest`
+    /// may move to an earlier major. Ignore dates outside the requested range.
+    fn tag_target<'p>(
+        &self,
+        doc: &'p Packument,
+        tag: &str,
+        target: Candidate<'p>,
+        range: Option<&DependencyRange>,
+        mut eligible: impl FnMut(&Candidate<'p>) -> Result<bool>,
+    ) -> Result<Option<Candidate<'p>>> {
+        if eligible(&target)? {
+            return Ok(Some(target));
+        }
+        let runner = self.runner_semantics();
+        if !runner.prefers_same_major_tag_fallback() {
+            return Ok(None);
+        }
+        let mut best: Option<((bool, bool, bool), Candidate<'p>)> = None;
+        for (raw, manifest) in &doc.versions {
+            let Some(candidate) = Candidate::parse(raw, runner, range) else {
+                continue;
+            };
+            // Use the same parsed version for membership, channel and ordering.
+            // A runner can support wider components than node_semver parses.
+            let version = &candidate.parsed;
+            let same_major = version.major() == target.parsed.major();
+            let same_kind = version.is_prerelease() == target.parsed.is_prerelease();
+            if *version > target.parsed
+                || (!same_major && (tag != "latest" || !same_kind))
+                || (!same_kind && target.parsed.is_prerelease())
+                || !eligible(&candidate)?
+            {
+                continue;
+            }
+            // Prefer a non-deprecated release, then the target major,
+            // then a stable release when the target was stable.
+            let rank = (!deprecated(manifest)?, same_major, same_kind);
+            if best
+                .as_ref()
+                .is_none_or(|(old_rank, old)| (rank, version) > (*old_rank, &old.parsed))
+            {
+                best = Some((rank, candidate));
+            }
+        }
+        Ok(best.map(|(_, choice)| choice))
+    }
+
     pub(super) fn select<'p>(
         &self,
         doc: &'p Packument,
         specifier: &str,
         direct: bool,
+        ui: &crate::ui::Ui,
     ) -> Result<&'p str> {
         let mode = self.settings.config["resolutionMode"]
             .as_str()
@@ -129,64 +204,114 @@ impl Registry {
         let lowest = direct && mode == "lowest-direct" && range.is_some();
         let pick = |age_filter: bool| -> Result<Option<&'p str>> {
             let eligible =
-                |v: &str| -> Result<bool> { Ok(!age_filter || self.old_enough(doc, v)?) };
-            // The library validates exact npm releases that the native
-            // parser cannot represent. Preserve an exact packument identity
-            // before attempting distribution-tag lookup.
+                |v: &Candidate<'_>| -> Result<bool> { Ok(!age_filter || self.old_enough(doc, v)?) };
+            // An exact npm release can exceed the native range parser's
+            // domain. A tag may also have a spurious same-named versions key.
             if range.is_none()
-                && let Some((version, _)) = doc.versions.get_key_value(specifier)
+                && let Some(parsed) = DependencyVersion::parse_exact_npm(specifier)
             {
-                return Ok(eligible(version)?.then_some(version));
+                let Some((raw, _)) = doc.versions.get_key_value(specifier) else {
+                    return Ok(None);
+                };
+                let exact = Candidate { raw, parsed };
+                return Ok(eligible(&exact)?.then_some(exact.raw));
             }
             let tag = if range.is_some() { "latest" } else { specifier };
-            if !lowest
-                && let Some(version) = doc.tags.get(tag)
-                && let Some(manifest) = doc.versions.get(version)
-                && range.as_ref().is_none_or(|r| {
-                    DependencyVersion::parse(version, runner)
-                        .is_some_and(|v| specifier == "*" || r.matches(&v))
-                })
-                && (range.is_none() || !deprecated(manifest)?)
-                && eligible(version)?
+            let wildcard = specifier == "*";
+            let tag_range = range.as_ref().filter(|_| !wildcard);
+            let mut tagged = doc
+                .tags
+                .get(tag)
+                .filter(|v| !lowest && doc.versions.contains_key(*v))
+                .and_then(|v| Candidate::parse(v, runner, tag_range));
+            let mut prerelease_error = None;
+            let mut resolve_tag = |target: Candidate<'p>| -> Result<Option<Candidate<'p>>> {
+                let stable_tag = !target.parsed.is_prerelease();
+                let candidate = self.tag_target(doc, tag, target, tag_range, |v| {
+                    match eligible(v) {
+                        // A same-major prerelease can outrank an earlier major
+                        // when repointing latest. Its date cannot invalidate
+                        // an available stable match for '*'.
+                        Err(error) if wildcard && stable_tag && v.parsed.is_prerelease() => {
+                            prerelease_error.get_or_insert(error);
+                            Ok(false)
+                        }
+                        result => result,
+                    }
+                })?;
+                if let Some(v) = &candidate
+                    && range.is_some()
+                    && deprecated(&doc.versions[v.raw])?
+                {
+                    return Ok(None);
+                }
+                Ok(candidate)
+            };
+            // A prerelease tag can only fall back to other prereleases. For
+            // '*' postpone that whole branch until stable matches run out.
+            let mut wildcard_prerelease = None;
+            if let Some(target) = tagged.take_if(|v| !wildcard || !v.parsed.is_prerelease())
+                && let Some(choice) = resolve_tag(target)?
             {
-                return Ok(Some(version));
+                if !wildcard || !choice.parsed.is_prerelease() {
+                    return Ok(Some(choice.raw));
+                }
+                // A young stable tag can itself be repointed to a prerelease.
+                wildcard_prerelease = Some(choice.raw);
             }
-            let Some(range) = &range else { return Ok(None) };
+            let Some(range) = &range else {
+                return Ok(None);
+            };
             // The common path only inspects version keys. Decode the deprecated
             // field if the best available release carries a deprecation notice.
-            let best = |skip_deprecated: bool| -> Result<Option<&'p str>> {
-                let mut result: Option<(DependencyVersion, &str)> = None;
+            enum Pass {
+                Matching,
+                NonDeprecated,
+                Prerelease,
+            }
+            let best = |pass: Pass| -> Result<Option<&'p str>> {
+                let mut result: Option<Candidate<'_>> = None;
+                let prerelease = matches!(pass, Pass::Prerelease);
+                let required = (!prerelease).then_some(range);
                 for (version, manifest) in &doc.versions {
-                    let Some(parsed) = DependencyVersion::parse(version, runner) else {
+                    let Some(candidate) = Candidate::parse(version, runner, required) else {
                         continue;
                     };
-                    if !(range.matches(&parsed) || lowest && specifier == "*")
-                        || result.as_ref().is_some_and(|(old, _)| {
+                    if prerelease && !candidate.parsed.is_prerelease()
+                        || result.as_ref().is_some_and(|old| {
                             if lowest {
-                                parsed >= *old
+                                candidate.parsed >= old.parsed
                             } else {
-                                parsed <= *old
+                                candidate.parsed <= old.parsed
                             }
                         })
-                        || !eligible(version)?
+                        || !eligible(&candidate)?
                     {
                         continue;
                     }
-                    if skip_deprecated && deprecated(manifest)? {
+                    if matches!(pass, Pass::NonDeprecated) && deprecated(manifest)? {
                         continue;
                     }
-                    result = Some((parsed, version));
+                    result = Some(candidate);
                 }
-                Ok(result.map(|(_, version)| version))
+                Ok(result.map(|v| v.raw))
             };
-            let chosen = best(false)?;
-            if let Some(version) = chosen
-                && !lowest
-                && deprecated(&doc.versions[version])?
-            {
-                return Ok(best(true)?.or(chosen));
+            if let Some(version) = best(Pass::Matching)? {
+                if !lowest && deprecated(&doc.versions[version])? {
+                    return Ok(best(Pass::NonDeprecated)?.or(Some(version)));
+                }
+                return Ok(Some(version));
             }
-            Ok(chosen)
+            if lowest && wildcard {
+                return best(Pass::Prerelease);
+            }
+            if let Some(target) = tagged {
+                return Ok(resolve_tag(target)?.map(|v| v.raw));
+            }
+            if let Some(error) = prerelease_error {
+                return Err(error);
+            }
+            Ok(wildcard_prerelease)
         };
         let mut selected = pick(self.min_age > 0)?;
         let strict = self.settings.config["minimumReleaseAgeStrict"]
@@ -201,6 +326,18 @@ impl Registry {
                 doc.name
             )
         })?;
+        if self.min_age > 0
+            && doc.publish_time(selected).is_none()
+            && !self.age_exclusions.matches(&doc.name, selected)?
+        {
+            let message = format!("missing publish time for {}@{selected}", doc.name);
+            if self.settings.config["minimumReleaseAgeIgnoreMissingTime"] == false {
+                return Err(message.into());
+            }
+            ui.warning(format!(
+                "{message}, skipping minimumReleaseAge for this release"
+            ));
+        }
         if let Some(policy) = self.settings.config["trustPolicy"].as_str()
             && policy != "off"
             && !self.trust_exclusions.matches(&doc.name, selected)?

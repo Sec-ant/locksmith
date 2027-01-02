@@ -277,6 +277,11 @@ mod tests {
         assert!(
             errors
                 .iter()
+                .all(|issue| issue.missing_project_child().is_none())
+        );
+        assert!(
+            errors
+                .iter()
                 .any(|issue| issue.path == ["packages", "retained@1.0.0", "resolution"])
         );
         assert!(
@@ -288,6 +293,39 @@ mod tests {
             !errors
                 .iter()
                 .any(|issue| issue.path == ["snapshots", "retained@1.0.0", "missing"])
+        );
+    }
+
+    #[test]
+    fn only_missing_project_children_are_recoverable_regardless_of_wording() {
+        let mut doc = graph();
+        // A malformed group and a dangling dependency can have the same diagnostic path.
+        doc["snapshots"]["retained@1.0.0"] = json!({
+            "dependencies":{"optionalDependencies":"1.0.0"},
+            "optionalDependencies":false
+        });
+        let mut issues = RawGraph::new(&doc, DocumentKind::Project)
+            .check(None)
+            .unwrap_err();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].path, issues[1].path);
+        for issue in &mut issues {
+            issue.message.clear();
+        }
+        assert_eq!(
+            issues
+                .iter()
+                .filter_map(ValidationIssue::missing_project_child)
+                .collect::<Vec<_>>(),
+            [("retained@1.0.0", "optionalDependencies")]
+        );
+        let environment = RawGraph::new(&doc, DocumentKind::Environment)
+            .check(None)
+            .unwrap_err();
+        assert!(
+            environment
+                .iter()
+                .all(|issue| issue.missing_project_child().is_none())
         );
     }
 
@@ -326,7 +364,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, LockfileError::InvalidGraph(issues)
             if issues.iter().any(|issue| issue.path == ["snapshots","link:legacy",""]
-                && issue.message == "missing snapshot @link:legacy")));
+                && issue.message == "missing snapshot @link:legacy"
+                && issue.missing_project_child().is_none())));
     }
 
     #[test]
@@ -336,6 +375,7 @@ mod tests {
             let issues = raw.check(None).unwrap_err();
             assert_eq!(issues.len(), 1);
             assert!(issues[0].path.is_empty());
+            assert!(issues[0].missing_project_child().is_none());
             assert_eq!(issues[0].message, "expected a mapping");
         }
     }

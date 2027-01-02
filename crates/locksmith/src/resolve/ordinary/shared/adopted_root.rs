@@ -132,7 +132,7 @@ fn fixes_peer(
                 name,
                 release,
                 &docs[1]["packages"][release],
-                |id| projects.manifests.get(id).copied(),
+                |id| projects.manifest(id),
             );
             required_peers::accepts(provider, previous, mode) == Some(false)
                 && required_peers::accepts(provider, wanted, mode) == Some(true)
@@ -186,10 +186,7 @@ fn owners_agree(
                     .and_then(|k| pin::package_parts(pin::package_key(k)).map(|(name, _)| name))
                     .or_else(|| {
                         raw.strip_prefix("link:").and_then(|path| {
-                            projects
-                                .manifests
-                                .get(graph::linked_importer(id, path).as_str())?["name"]
-                                .as_str()
+                            projects.manifest(&graph::linked_importer(id, path))?["name"].as_str()
                         })
                     });
                 if alias == child.alias || package == Some(child.package) {

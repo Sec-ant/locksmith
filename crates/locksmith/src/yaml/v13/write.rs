@@ -1,5 +1,6 @@
 //! Produce compact wire references, adding explicit peer selectors only
 //! where resolving a bare version would pick a different instance.
+mod naming;
 use super::{
     Binding, GROUPS, Hints, Object, PEERS, RECORDS, Result, entries,
     graph::{Instances, Selection},
@@ -346,76 +347,35 @@ impl Instances {
         for (&key, &i) in index {
             keys[i] = key;
         }
-        #[derive(Default)]
-        struct Variation {
-            count: usize,
-            first: Option<usize>,
-            nested: bool,
-        }
-        // Count each (peer, version) once per instance. A lower count than
-        // the package total means the binding is absent or differs elsewhere.
-        let mut variations = HashMap::new();
-        for range in self.packages.values().filter(|r| r.len() > 1) {
-            for i in range.clone() {
-                let tokens = pin::context_tokens(keys[i]);
-                for (name, peer) in entries(&self.nodes[i].1, PEERS) {
-                    let variation = variations
-                        .entry((range.start, name, version(peer)))
-                        .or_insert_with(Variation::default);
-                    variation.count += 1;
-                    // A flattened transitive group identifies its consumer by
-                    // version alone. Retain the target to check selection, but
-                    // don't name every implicit variant of a cyclic provider.
-                    let flat_below = peer["below"] == true
-                        && tokens.as_ref().is_some_and(|items| {
-                            items
-                                .iter()
-                                .any(|&(n, v)| n == name && Some(v) == version(peer))
-                        });
-                    if !flat_below && let Some(&provider) = wanted.providers[i].get(name) {
-                        variation.nested |= *variation.first.get_or_insert(provider) != provider;
-                    }
-                }
-            }
-        }
+        let (order, components) = super::graph::components(&wanted.providers);
+        let selectors = naming::selectors(self, wanted, &keys, &components);
         let mut labels = vec![None; self.roots];
-        let (order, component_of) = super::graph::components(&wanted.providers);
         let mut budgets = vec![(0, 0); self.roots];
         for i in order {
-            let (package, record) = &self.nodes[i];
-            let range = &self.packages[package];
-            if range.len() == 1 {
+            let package = &self.nodes[i].0;
+            if self.packages[package].len() == 1 {
                 continue;
             }
-            let mut label = BTreeMap::new();
+            let mut label = Object::new();
             let (mut depth, mut size) = (1, 0);
-            for (name, peer) in entries(record, PEERS) {
-                let target = wanted.providers[i].get(name);
-                let variation = &variations[&(range.start, name, version(peer))];
-                if variation.count != range.len() || variation.nested {
-                    size += 1;
-                    let child = target
-                        .copied()
-                        .filter(|&j| variation.nested && component_of[i] != component_of[j]);
-                    if let Some(j) = child {
-                        depth = depth.max(budgets[j].0 + 1);
-                        size += budgets[j].1;
-                    }
-                    // Match pnpm's NamingBudget before copying a selector. A
-                    // shared subgraph can otherwise expand exponentially in YAML.
-                    if depth > 32 || size > 4096 {
-                        return Err(invalid(format!("peer selector too large for {package}")));
-                    }
-                    let value = &peer["version"];
-                    let reference = match child.and_then(|j| labels[j].as_ref()) {
-                        Some(with) => json!({"version":value,"with":with}),
-                        None => value.clone(),
-                    };
-                    label.insert(name.clone(), reference);
+            for edge in &selectors[i] {
+                size += 1;
+                if let Some(j) = edge.nested {
+                    depth = depth.max(budgets[j].0 + 1);
+                    size += budgets[j].1;
                 }
+                // Check the expanded tree before copying a shared label.
+                if depth > naming::MAX_DEPTH || size > 4096 {
+                    return Err(invalid(format!("peer selector too large for {package}")));
+                }
+                let reference = match edge.nested.and_then(|j| labels[j].as_ref()) {
+                    Some(with) => json!({"version":edge.version,"with":with}),
+                    None => Value::String(edge.version.into()),
+                };
+                label.insert(edge.name.into(), reference);
             }
             budgets[i] = (depth, size);
-            labels[i] = Some(Value::Object(label.into_iter().collect()));
+            labels[i] = Some(Value::Object(label));
         }
         Ok(labels)
     }
@@ -453,7 +413,7 @@ impl Instances {
         }
         let mut defer_below = true;
         loop {
-            let actual = self.resolve()?;
+            let (actual, _) = self.resolve()?;
             // A provider can select the right index but acquire the wrong
             // identity through one of its own peers. pnpm names those edges
             // too, including references from outside the affected subtree.
@@ -553,6 +513,7 @@ pub(super) fn rekey(
     bindings: Option<&super::Table>,
     patch_policy: patch::RangePolicy,
     duplicate: fn(&str) -> crate::LockfileError,
+    inferred: Option<&BTreeSet<String>>,
 ) -> Result<Option<super::Table>> {
     let (mut graph, index) = instances(doc, bindings, patch_policy)?;
     graph.add_projects(
@@ -562,7 +523,23 @@ pub(super) fn rekey(
     );
     let wanted = graph.shorten(&index)?;
     let keys = graph.keys(doc, &wanted.providers)?;
-    if index.iter().any(|(&old, &i)| old != keys[i]) {
+    // A missing child can erase inherited unbound peer names even when
+    // its parent keeps the same key. Recompute only implicit declarations
+    // in the repaired closure. Explicit lists and detached records survive.
+    let mut changed = index.iter().any(|(&old, &i)| old != keys[i]);
+    if let Some(inferred) = inferred.filter(|set| !set.is_empty()) {
+        let live = crate::model::graph::reachable(doc);
+        let names = graph.unbound(&wanted.children, &doc["packages"])?;
+        for (&old, &i) in &index {
+            if inferred.contains(old) && live.snapshots.contains(old) {
+                let slot = &mut graph.nodes[i].1["unboundPeerDependencies"];
+                let expected = Value::from(names[i].clone());
+                changed |= *slot != expected;
+                *slot = expected;
+            }
+        }
+    }
+    if changed {
         return graph
             .materialize(
                 doc.as_object_mut().expect("document mapping"),

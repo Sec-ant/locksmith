@@ -193,8 +193,8 @@ impl<'a> Comparison<'a> {
                 && field == "publishDirectory"
                 && self
                     .evidence
-                    .manifests
-                    .get(id)
+                    .projects
+                    .manifest(id)
                     .is_some_and(|m| m["publishConfig"].get("directory") == values[2])
             {
                 (

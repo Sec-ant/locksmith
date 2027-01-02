@@ -290,6 +290,85 @@ fn existing_workspace_links_must_satisfy_the_final_workspace_version() {
 }
 
 #[test]
+fn workspace_ambiguity_applies_only_to_the_selected_version() {
+    let input =
+        Lockfile::parse("lockfileVersion: '9.0'\nimporters: {'.': {}, a: {}, b: {}, c: {}}")
+            .unwrap();
+    let select = |runner: &str, request: &str, versions: [&str; 3]| {
+        let config =
+            WorkspaceConfig::from_pnpm_version(&json!({}), &runner.parse().unwrap()).unwrap();
+        let mut manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{"choice":format!("workspace:{request}")}}),
+        )]);
+        for (id, version) in ["a", "b", "c"].into_iter().zip(versions) {
+            manifests.insert(id.to_string(), json!({"name":"lib","version":version}));
+        }
+        let ctx = MergeContext {
+            target: MergeTarget::Ours,
+            manifests: &manifests,
+            configurations: [&config; 3],
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            registry: None,
+        };
+        merge(&input, &input, &input, Some(&ctx))
+    };
+    for (spec, mut versions, winner) in [
+        ("lib@^1", ["1.0.0", "1.2.0", "2.0.0"], "1.2.0"),
+        ("lib@^1", ["1.0.0", "2.0.0", "2.0.0"], "1.0.0"),
+        ("lib@*", ["1.0.0", "1.0.0", "2.0.0-beta.1"], "2.0.0-beta.1"),
+        ("lib@*", ["daily", "nightly", "alpha"], "nightly"),
+        // UTF-16 orders the surrogate pair before the private-use character.
+        ("lib@*", ["\u{10000}", "\u{e000}", "z"], "\u{e000}"),
+        ("lib@nightly", ["nightly", "1.0.0", "nightly"], "1.0.0"),
+        ("lib@nightly", ["nightly", "daily", "weekly"], "weekly"),
+        ("lib@*", ["*", "1.0.0", "*"], "1.0.0"),
+        ("lib@x", ["x", "1.0.0", "2.0.0-beta.1"], "2.0.0-beta.1"),
+        ("lib@v1.0.0", ["v1.0.0", "1.0.0", "2.0.0"], "1.0.0"),
+        (
+            "lib@v1.0.9007199254740991",
+            ["v1.0.9007199254740991", "1.0.0", "2.0.0"],
+            "v1.0.9007199254740991",
+        ),
+        (
+            "lib@v1.0.9007199254740991",
+            ["v1.0.9007199254740991", "1.0.9007199254740991", "2.0.0"],
+            "1.0.9007199254740991",
+        ),
+        ("lib@1.0.0+b", ["1.0.0+b", "1.0.0", "1.0.0+a"], "1.0.0"),
+        ("lib@^1", ["1.0.0+b", "1.0.0+a", "2.0.0"], "1.0.0+a"),
+        ("lib@1", ["1", "1.2.0", "2.0.0"], "1"),
+    ] {
+        // Assign the winning version to each directory in turn.
+        for _ in 0..versions.len() {
+            let index = versions.iter().position(|v| *v == winner).unwrap();
+            let lock = select("12.31.0", spec, versions).unwrap();
+            assert_eq!(
+                lock.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
+                ["link:a", "link:b", "link:c"][index],
+                "{spec} with {versions:?}"
+            );
+            versions.rotate_left(1);
+        }
+    }
+    let native = select("12.29.0", "lib@v1.0.0", ["v1.0.0", "1.0.0", "2.0.0"]).unwrap();
+    assert_eq!(
+        native.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
+        "link:b"
+    );
+    let by_path = select("12.31.0", "./b", ["1.0.0", "1.0.0", "2.0.0"]).unwrap();
+    assert_eq!(
+        by_path.project().unwrap()["importers"]["."]["dependencies"]["choice"]["version"],
+        "link:b"
+    );
+    let err = select("12.31.0", "lib@^1", ["1.0.0", "1.0.0", "2.0.0"]).unwrap_err();
+    assert!(
+        matches!(err,LockfileError::ResolutionRequired{message,..} if message.contains("lib@1.0.0") && message.contains("a, b"))
+    );
+}
+
+#[test]
 fn duplicate_workspace_names_only_block_a_link_that_uses_the_name() {
     let input =
         Lockfile::parse("lockfileVersion: '9.0'\nimporters: {'.': {}, a: {}, b: {}}").unwrap();

@@ -3,7 +3,7 @@
 //! See pnpm/crates/lockfile/src/next_format at pnpm v12.29.0 / v13 alpha.
 mod bindings;
 use crate::model::graph::{
-    InstancePeers as Peers, PeerBinding as Binding, PeerSelections as Table,
+    CompactReference, InstancePeers as Peers, PeerBinding as Binding, PeerSelections as Table,
 };
 pub(crate) use bindings::Bindings;
 mod flow;
@@ -79,6 +79,8 @@ fn entries<'a>(record: &'a Value, field: &str) -> impl Iterator<Item = (&'a Stri
 #[derive(Debug, Default)]
 pub(super) struct Hints {
     bindings: std::sync::Arc<Table>,
+    pub(super) unresolved: Vec<CompactReference>,
+    inferred: BTreeSet<String>,
     // pnpm 12.19–12.21 read dependency flags from a separate project map.
     separate_meta: bool,
     // Retain the first abbreviated range or tag for runner-specific diagnostics.
@@ -92,6 +94,7 @@ pub(super) fn decode(
     root: &mut Object,
     patch_policy: patch::RangePolicy,
     catalog_policy: patch::RangePolicy,
+    repair: bool,
 ) -> Result<Hints> {
     for field in ["importers", "snapshots"].into_iter().chain(RECORDS) {
         if root.contains_key(field) {
@@ -114,8 +117,9 @@ pub(super) fn decode(
                 .values()
                 .any(|project| project.get("dependenciesMeta").is_some())
         });
-    let projects = projects::expand(root)?;
+    let projects = projects::expand(root, repair)?;
     let mut graph = Instances {
+        repairing: repair,
         patch_policy,
         ..Default::default()
     };
@@ -123,6 +127,7 @@ pub(super) fn decode(
     let mut separate_specifiers = BTreeSet::new();
     let mut remaining = EXPANSION_LIMIT;
     for (key, record) in take_map(root, "packages")? {
+        let variants_listed = repair && record.get("snapshots").is_some();
         let separate = record.get("specifiers").is_some();
         let (metadata, variants) = packages::split(&key, object(record, &key)?, &mut remaining)?;
         // Match pnpm's file_directory ID. A terminal parenthesis in a
@@ -132,6 +137,9 @@ pub(super) fn decode(
             .then(|| format!("{key}/"));
         graph.add_package(&key, terminated.as_deref().unwrap_or(&key), variants);
         let id = terminated.unwrap_or(key);
+        if variants_listed {
+            graph.variant_lists.insert(id.clone());
+        }
         if separate {
             separate_specifiers.insert(id.clone());
         }
@@ -143,8 +151,14 @@ pub(super) fn decode(
     }
     put(root, "packages", packages);
     graph.add_projects(projects);
+    let mut unresolved = Vec::new();
+    let mut inferred = BTreeSet::new();
     Ok(Hints {
-        bindings: graph.restore(root)?.into(),
+        bindings: graph
+            .restore(root, repair.then_some((&mut unresolved, &mut inferred)))?
+            .into(),
+        unresolved,
+        inferred,
         legacy_catalog,
         separate_meta: separate_meta || !separate_specifiers.is_empty(),
         separate_specifiers,

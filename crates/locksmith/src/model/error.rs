@@ -42,6 +42,37 @@ pub struct ValidationIssue {
     pub path: Vec<String>,
     /// Description of the invalid field or reference.
     pub message: String,
+    cause: ValidationCause,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidationCause {
+    MissingSnapshotReference,
+    Other,
+}
+
+impl ValidationIssue {
+    pub(crate) fn missing_snapshot_reference(
+        document: DocumentKind,
+        path: [&str; 3],
+        target: &str,
+    ) -> Self {
+        Self {
+            cause: ValidationCause::MissingSnapshotReference,
+            ..issue(document, &path, format!("missing snapshot {target}"))
+        }
+    }
+
+    /// Only a dangling child of a project snapshot can be completed from its parent.
+    pub(crate) fn missing_project_child(&self) -> Option<(&str, &str)> {
+        let [section, parent, name] = self.path.as_slice() else {
+            return None;
+        };
+        (self.cause == ValidationCause::MissingSnapshotReference
+            && self.document == DocumentKind::Project
+            && section == "snapshots")
+            .then_some((parent, name))
+    }
 }
 
 impl ConflictKind {
@@ -113,6 +144,7 @@ pub(crate) fn issue(
         document: kind,
         path: path.iter().map(|s| (*s).into()).collect(),
         message: message.into(),
+        cause: ValidationCause::Other,
     }
 }
 

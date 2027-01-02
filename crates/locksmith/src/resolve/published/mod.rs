@@ -1452,7 +1452,6 @@ fn required_releases<'r>(
         return Ok(keys);
     };
     let config = context.configuration;
-    let snapshots = graph::section(doc, "snapshots");
     let mut visited = std::collections::HashSet::new();
     let mut pending = Vec::new();
     for (id, manifest) in context.manifests {
@@ -1486,15 +1485,16 @@ fn required_releases<'r>(
         }
     }
     while let Some((_, name, reference)) = pending.pop() {
-        if reference.starts_with("link:") {
+        let Some(locator) = pin::SnapshotLocator::from_raw(reference) else {
             continue;
-        }
-        let key = graph::repair_snapshot_key(name, reference, snapshots);
+        };
+        let key = graph::repair_snapshot_key(name, locator, doc);
         if visited.contains(&key) {
             continue;
         }
-        let release = pin::package_key(&key);
-        let snapshot = doc["snapshots"].get(&key);
+        let package = key.package();
+        let release = package.as_str();
+        let snapshot = doc["snapshots"].get(key.as_str());
         if (snapshot.is_none() || doc["packages"].get(release).is_none())
             && let Some((release, _)) = registry.releases.get_key_value(release)
         {
@@ -1505,7 +1505,7 @@ fn required_releases<'r>(
                 snapshot,
                 crate::DocumentKind::Project,
                 "snapshots",
-                &key,
+                key.as_str(),
                 false,
                 &mut Vec::new(),
             ));

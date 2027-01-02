@@ -11,16 +11,6 @@ use std::{
     collections::{BTreeSet, HashSet},
 };
 
-fn missing_snapshot_edge(issue: &ValidationIssue) -> Option<(&str, &str)> {
-    let [section, parent, name] = issue.path.as_slice() else {
-        return None;
-    };
-    (issue.document == DocumentKind::Project
-        && section == "snapshots"
-        && issue.message.starts_with("missing snapshot "))
-    .then_some((parent, name))
-}
-
 /// Drop a broken installed-only branch only when all callers of its records
 /// can also be discarded. A baseline record or a live importer keeps the whole
 /// chain relevant, including references through an explicit v13 below binding.
@@ -34,7 +24,7 @@ pub(super) fn discard_dangling_orphans(
     let native = candidate.project()?;
     let mut pending = issues
         .iter()
-        .map(|issue| missing_snapshot_edge(issue).map(|(parent, _)| parent))
+        .map(|issue| issue.missing_project_child().map(|(parent, _)| parent))
         .collect::<Option<Vec<_>>>()?;
     let sources = [Some(base), assembled.and_then(Lockfile::project)];
     let owners = graph::ReverseOwners::including_orphans(
@@ -214,7 +204,7 @@ impl<'a> Sources<'a> {
     }
 
     fn repair<'i>(&'i self, output: &Lockfile, issue: &'i ValidationIssue) -> Option<Repair<'i>> {
-        let (parent, name) = missing_snapshot_edge(issue)?;
+        let (parent, name) = issue.missing_project_child()?;
         if !self.same_release(parent)
             || !self.baseline.same_project_peers(self.assembled, parent)
             || !self.baseline.same_project_peers(output, parent)

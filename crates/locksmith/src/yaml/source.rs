@@ -21,6 +21,7 @@ use crate::{DocumentKind, LockfileError, Value, model::schema};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceRole {
     Current,
+    Repair,
     Baseline,
 }
 
@@ -197,6 +198,12 @@ fn v13_range(text: &str, normalized: &str, mut range: Range<usize>) -> Range<usi
 }
 
 impl Source {
+    pub(crate) fn unresolved_project_edges(&self) -> &[crate::model::graph::CompactReference] {
+        self.v13
+            .get(&DocumentKind::Project)
+            .map_or(&[], |h| &h.unresolved)
+    }
+
     pub(crate) fn incompatible_catalog(
         &self,
         kind: DocumentKind,

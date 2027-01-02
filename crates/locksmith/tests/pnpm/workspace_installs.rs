@@ -334,6 +334,99 @@ fn merged_bootstrap_config_dependencies_pass_a_clean_frozen_install() {
 
 #[test]
 #[ignore = "requires PNPM_BIN, local workspace only"]
+fn recorded_catalog_links_survive_a_new_workspace_candidate_and_repair() {
+    use locksmith::{MergeContext, MergeTarget, RepairContext, merge, repair};
+    use std::collections::BTreeMap;
+
+    if super::pnpm_version() < &(12, 26, 0).into() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let store = dir.join("store");
+    let path = dir.join("pnpm-lock.yaml");
+    let raw = json!({"packages":["packages/*"],"catalog":{"choice":"workspace:lib@^1"}});
+    let config = cfg(&raw);
+    let manifest = json!({"name":"app","private":true,"dependencies":{"choice":"catalog:"}});
+    fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+    fs::write(dir.join("pnpm-workspace.yaml"), raw.to_string()).unwrap();
+    let mut manifests = BTreeMap::from([(".".into(), manifest)]);
+    for (id, version) in [("packages/a", "1.0.0"), ("packages/b", "1.2.0")] {
+        let member = json!({"name":"lib","version":version});
+        fs::create_dir_all(dir.join(id)).unwrap();
+        fs::write(dir.join(id).join("package.json"), member.to_string()).unwrap();
+        manifests.insert(id.into(), member);
+        install(dir, &store, false);
+    }
+    let original = fs::read_to_string(&path).unwrap();
+    let input = Lockfile::parse(&original).unwrap();
+    let doc = input.project().unwrap();
+    assert_eq!(
+        doc["importers"]["."]["dependencies"]["choice"]["version"],
+        "link:packages/a"
+    );
+    // A plausible member version is not the header a frozen install checks.
+    let text = original.replace("version: workspace:lib@^1", "version: 1.0.0");
+    assert_ne!(text, original);
+    fs::write(&path, &text).unwrap();
+    let bad = super::run_install(dir, &store, true);
+    assert!(
+        !bad.status.success(),
+        "pnpm accepted a member version in the catalog"
+    );
+    let lock = Lockfile::parse(&text).unwrap();
+    let patches = BTreeMap::new();
+    assert!(
+        lock.validate_workspace(
+            &manifests,
+            &Default::default(),
+            &config,
+            &patches,
+            Default::default(),
+            |_| Ok(None)
+        )
+        .is_err()
+    );
+    for output in [
+        repair(
+            &text,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &patches,
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        ),
+        merge(
+            &lock,
+            &lock,
+            &lock,
+            Some(&MergeContext {
+                target: MergeTarget::Ours,
+                manifests: &manifests,
+                configurations: [&config; 3],
+                configuration: &config,
+                patches: &patches,
+                registry: None,
+            }),
+        ),
+    ] {
+        let output = output.unwrap();
+        assert_eq!(
+            output.project().unwrap()["importers"],
+            input.project().unwrap()["importers"]
+        );
+        let rendered = output.to_yaml(Default::default()).unwrap();
+        assert_eq!(rendered, original);
+        fs::write(&path, rendered).unwrap();
+        install(dir, &store, true);
+    }
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN, local workspace only"]
 fn workspace_range_grammar_matches_native_runner() {
     use std::{collections::BTreeMap, env, process::Command};
     let runner = super::pnpm_version();
@@ -350,7 +443,7 @@ fn workspace_range_grammar_matches_native_runner() {
         12 => runner >= &(12, 19, 0).into(),
         _ => false,
     };
-    for (leaf_version, specifier, expected, frozen_expected) in [
+    let mut cases = vec![
         ("1.2.0", "workspace:> =1.0.0", legacy, legacy),
         ("1.2.0", "> =1.0.0", legacy, legacy),
         ("1.2.0", "npm:> =1.0.0", shorthand, shorthand),
@@ -365,7 +458,20 @@ fn workspace_range_grammar_matches_native_runner() {
             false,
         ),
         ("1", "workspace:next", nonsemver_fresh, nonsemver_frozen),
-    ] {
+    ];
+    if runner.major() == 12 && runner >= &(12, 30, 0).into() {
+        cases.extend([
+            ("1.2.0-beta.1", "workspace:x", true, false),
+            ("1.2.0-beta.1", "workspace:*", true, true),
+            ("daily", "workspace:x", true, false),
+            ("x", "workspace:x", true, true),
+            ("1.2.0-beta.1", "x", true, false),
+            ("1.2.0-beta.1", "*", true, true),
+            ("daily", "x", true, false),
+            ("x", "x", true, true),
+        ]);
+    }
+    for (leaf_version, specifier, expected, frozen_expected) in cases {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let leaf = json!({"name":"leaf","version":leaf_version});

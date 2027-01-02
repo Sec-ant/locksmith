@@ -49,7 +49,9 @@ impl Registry {
         for (name, doc) in &mut packages {
             for (version, body) in doc["versions"].as_object_mut().unwrap() {
                 body["name"] = (*name).into();
-                body["version"] = version.clone().into();
+                if body.get("version").is_none() {
+                    body["version"] = version.clone().into();
+                }
                 body["dist"] = json!({"integrity":INTEGRITY, "tarball":format!("{base}/artifacts/{name}-{version}.tgz")});
             }
         }

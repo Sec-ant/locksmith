@@ -1,3 +1,5 @@
+mod selectors;
+
 use super::super::{Lockfile, Value, json, lock};
 use super::roundtrip;
 use locksmith::{FormatOptions, WorkspaceConfig, merge};
@@ -378,47 +380,6 @@ fn a_direct_alias_can_also_identify_a_transitive_peer_in_each_variant() {
             format!("peer@1.0.0(host@{host})")
         );
     }
-}
-
-#[test]
-fn a_selector_exceeding_pnpms_nesting_limit_fails_before_expansion() {
-    let mut doc = json!({"lockfileVersion":"13.0","settings":{"peersSuffixMaxLength":16},
-        "projects":{"one":{"dependencies":{"host":"1.0.0"}},"two":{"dependencies":{"host":"2.0.0"}}},
-        "packages":{"host@1.0.0":{"integrity":"sha512-one"},"host@2.0.0":{"integrity":"sha512-two"}}});
-    // Each level is unambiguous by scope, but naming a specific instance
-    // would require one more nested "with" than the previous level.
-    for i in 0..33 {
-        let name = format!("layer-{i}");
-        let mut record =
-            json!({"integrity":"sha512-layer","peerDependencies":{"host":"*"},"snapshots":[]});
-        let previous = format!("layer-{}", i - 1);
-        if i > 0 {
-            record["peerDependencies"][&previous] = "*".into();
-        }
-        for (id, host) in [("one", "1.0.0"), ("two", "2.0.0")] {
-            doc["projects"][id]["dependencies"][&name] = "1.0.0".into();
-            let mut peer = json!({"host":{"version":host}});
-            if i > 0 {
-                peer[&previous] = json!({"version":"1.0.0"});
-            }
-            record["snapshots"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"peerDependencies":peer}));
-        }
-        doc["packages"][format!("{name}@1.0.0")] = record;
-    }
-    let input = lock(doc);
-    let error = input
-        .to_yaml(FormatOptions {
-            canonical: true,
-            ..Default::default()
-        })
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("peer selector too large"),
-        "{error}"
-    );
 }
 
 #[test]

@@ -26,9 +26,10 @@ fn implied_release(spec: &str) -> Option<&str> {
     .then_some(version)
 }
 
-// Before pnpm 12.30 a catalog used only by explicit workspace links
-// could store the range or tag as a scalar. No registry pin is implied.
-fn linked_entries(
+// Before pnpm 12.30 a catalog used only by explicit links or injected
+// directories could store a range or tag as a scalar. Each workspace
+// must still carry its own local pin.
+fn local_entries(
     projects: Option<&Value>,
     policy: crate::model::patch::RangePolicy,
 ) -> BTreeMap<(&str, &str), bool> {
@@ -46,9 +47,13 @@ fn linked_entries(
                         .or_else(|| dep["specifier"].as_str())
                         .and_then(schema::catalog_name)
                     {
-                        *linked.entry((slot, name.as_str())).or_insert(true) &= dep["version"]
-                            .as_str()
-                            .is_some_and(|v| v.starts_with("link:"));
+                        let injected = dep["injected"] == true
+                            || project["dependenciesMeta"][name]["injected"] == true;
+                        *linked.entry((slot, name.as_str())).or_insert(true) &=
+                            dep["version"].as_str().is_some_and(|v| {
+                                v.starts_with("link:")
+                                    || (injected && pin::file_pin(name, v).is_some())
+                            });
                     }
                 }
             }
@@ -69,7 +74,7 @@ pub(super) fn expand_catalogs(
 ) -> Result<Option<String>> {
     let mut legacy_shorthand = None;
     if let Some(mut catalogs) = root.shift_remove("catalogs") {
-        let linked = linked_entries(root.get("projects"), policy);
+        let linked = local_entries(root.get("projects"), policy);
         for (catalog, deps) in catalogs
             .as_object_mut()
             .ok_or_else(|| invalid("expected catalogs mapping"))?
@@ -154,7 +159,7 @@ impl<'a> Implied<'a> {
     }
 }
 
-pub(super) fn expand(root: &mut Object) -> Result<Object> {
+pub(super) fn expand(root: &mut Object, repair: bool) -> Result<Object> {
     let mut projects = take_map(root, "projects")?;
     let linked = unique_paths(
         projects
@@ -187,11 +192,18 @@ pub(super) fn expand(root: &mut Object) -> Result<Object> {
                 };
                 let spec = specifier(&pin, id, name)?;
                 if !pin.contains_key("version") {
-                    let version = implied.version(id, name, spec).ok_or_else(|| {
-                        invalid(format!(
-                            "cannot infer a version for {id}/{name} from {spec}"
-                        ))
-                    })?;
+                    // Removing an injected directory can erase the only source
+                    // of its path. Keep the request unresolved until repair can
+                    // verify a parent's file pin against the final workspace.
+                    let version = match implied.version(id, name, spec) {
+                        Some(version) => version,
+                        None if repair && spec.starts_with("workspace:") => spec.to_owned(),
+                        None => {
+                            return Err(invalid(format!(
+                                "cannot infer a version for {id}/{name} from {spec}"
+                            )));
+                        }
+                    };
                     pin.insert("version".into(), version.into());
                 }
                 let mut flags = Object::new();
@@ -308,7 +320,7 @@ pub(super) fn compact_catalogs(
     projects: Option<&Value>,
     policy: crate::model::patch::RangePolicy,
 ) {
-    let linked = linked_entries(projects, policy);
+    let linked = local_entries(projects, policy);
     for (slot, catalog) in catalogs.as_object_mut().into_iter().flatten() {
         for (name, dep) in catalog.as_object_mut().into_iter().flatten() {
             let local = linked.get(&(slot.as_str(), name.as_str())) == Some(&true);

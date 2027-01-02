@@ -147,8 +147,29 @@ impl Bindings {
         patch_policy: crate::model::patch::RangePolicy,
         duplicate: fn(&str) -> LockfileError,
     ) -> Result<()> {
-        if let Some(bindings) = super::write::rekey(doc, self.table(kind), patch_policy, duplicate)?
+        if let Some(bindings) =
+            super::write::rekey(doc, self.table(kind), patch_policy, duplicate, None)?
         {
+            self.0.insert(kind, Arc::new(bindings));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn repair_project(
+        &mut self,
+        doc: &mut Value,
+        source: &Source,
+        patch_policy: crate::model::patch::RangePolicy,
+    ) -> Result<()> {
+        let kind = DocumentKind::Project;
+        let hints = &source.v13[&kind];
+        if let Some(bindings) = super::write::rekey(
+            doc,
+            self.table(kind),
+            patch_policy,
+            super::duplicate_snapshot,
+            Some(&hints.inferred),
+        )? {
             self.0.insert(kind, Arc::new(bindings));
         }
         Ok(())

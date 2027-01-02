@@ -85,6 +85,10 @@ operations should consume the typed result rather than normalize the original st
 
 - **Runner policy:** `RunnerSemantics` centralizes version boundaries independently of
   explicit workspace settings; it borrows the actual selected version.
+- **Workspace selection:** `PinSearch` determines which candidates a declaration
+  can use. An explicit injection needs an importer witness. An ordinary request
+  may fall back to transitive or registry candidates. Legacy link-only evidence
+  is computed once per importer in each source document.
 - **Catalog identity:** `CatalogSpecifier` carries the authored spelling, effective
   registry interpretation and runner together. Importer evidence settles ambiguous
   shorthand only for unknown runners; conflicting evidence needs an explicit policy.
@@ -279,7 +283,11 @@ For a cross-major pnpm upgrade, declare the exact pnpm version in each root mani
    - With no explicit workspace configuration, a mixed identity involving a linked peer must agree with the encoding evidenced by the input instances. If the evidence permits different output keys, convergence reports `ResolutionRequired`. The lockfile format version alone does not distinguish these encodings.
    - Unrelated consumers keep their baseline bindings. If a cycle or shared instance requires incompatible bindings, convergence keeps the installed peer assignments on those paths and can still restore unrelated child pins.
 5. For workspace rule edits, identify the projects affected by each catalog, override, or package-extension change. Keep the installed edges where the new rule requires them and restore the rest. For an unchanged parent release with matching patch and peers, a locked instance is evidence for its child pins; for an upgraded parent, published dependency ranges can justify reusing an earlier child after integrity and override checks.
-6. Prune records made unreachable by the edit. Preserve pre-existing orphans outside its scope and check the resulting dependency graph.
+6. Compare the proposed graph with the installation along matching importer paths. Keep transitive version updates when the declarations, resolution settings and direct pins are unchanged. An explicit `--keep-installed` request also protects transitive updates below that dependency during mixed edits. Preserve newly satisfied required peers and avoid splitting releases consolidated by `autoDedupe`. Check sharing and provider scope when restoring installed subtrees.
+   - Each direct update must be justified for its importer, dependency group, alias and pair of releases. A shared descendant alone cannot authorize another direct update.
+   - Count a consolidation only when all live readers of the displaced release participate. If one reader keeps it, reconsider any other consolidation that depended on this one. Unreachable records do not count as readers.
+   - A repaired required peer can change the identity of the enclosing instance. Keep independently selected ordinary children where the same parent artifact and its provider bindings allow them.
+7. Prune records made unreachable by the edit. Preserve pre-existing orphans outside its scope and check the resulting dependency graph. After the final direct pins are known, project publication times onto those releases.
 
 ### Selection and reporting
 
@@ -338,6 +346,32 @@ Baseline: `foo@1.0.0` depends on `leaf@1.0.0`; the app also depends on `bar@1.0.
 5. Reapply package extensions and peer bindings, then repeat until the graph is stable.
 6. Keep unrelated, unreachable records in the source. If the workspace closure needs no repair, return the original bytes.
 
+A reference such as `lib@file:lib` can be a complete snapshot key. Before
+choosing a new pin, repair checks the recorded file against a temporary view
+that can borrow missing package and snapshot records from any number of
+agreeing parents. Repeating a parent adds no evidence. If a contextual merge
+is needed, repair checks the selected pin against the catalog in its source
+graph. Both paths carry the selected key into the reachable walk. Only that
+walk installs records, checking the package before its snapshots and peer
+bindings.
+
+In v13, deleting a package can shorten the keys of its consumers. Deleting
+one variant can also redirect a short reference to the only variant left.
+Repair checks the selected provider chain against each explicit `with`.
+If the chain is missing, the selector keeps consumers distinct until
+their complete bindings can be verified. The graph walk consults parent
+evidence only for retained references, including ones first reached
+through a restored package. It compares normalized directory identities
+throughout.
+
+A parent must identify the same release and match the selector or the
+visible providers. When versions tie, a sibling's full instance identity
+can distinguish nested bindings. Ordinary pins settle before peers that
+inherit them from an ancestor. Different parents can supply different
+instances. If they disagree about the same reference, repair reports the
+conflict. It rebuilds consumer keys from the restored bindings before
+writing the lock.
+
 ### Comparison with pnpm
 
 `pnpm install` rewrites the lockfile from the manifests. `repair` preserves every valid pin and only adds or removes the records needed to make the graph consistent. It also preserves the source text, which is why a healthy input comes back unchanged.
@@ -385,6 +419,8 @@ locksmith checks each document's `lockfileVersion` independently. A v9 environme
 In [pnpm's v13 format](https://github.com/pnpm/pnpm/tree/v12.29.0/pnpm/crates/lockfile/src/next_format), `projects` holds workspace declarations. Each package stores shared edges once and lists any differences between installed instances in its `snapshots` array. A short reference such as `"plugin": "1.0.0"` can select a different instance in each project, depending on its peer providers. An explicit `with` map identifies the instance when the surrounding dependencies are insufficient. A `below` binding describes a peer used by a descendant.
 
 On input, locksmith resolves these references to peer-qualified snapshot keys. On output, it checks which instance each short reference would select, writes selectors where needed, then reads the rendered document back and compares the graph and override order. An ambiguous edit that changes a binding fails verification. Directory packages with recorded declarations also participate in `validate --workspace`, even when a range edit would still accept the locked version.
+
+Before expanding `with`, the writer tries to distinguish every instance of a package by the versions of peers bound in every instance. If those tuples collide, a single peer can identify the instances when each repeated version points to a distinct provider already distinguished in an earlier round. This follows [pnpm's compact selector strategy](https://github.com/pnpm/pnpm/pull/19397). A path that deploy could collapse with another path cannot establish uniqueness. The writer keeps the original varying bindings when neither check succeeds, including an empty selector for a missing optional peer. Each expanded selector remains limited to 32 levels and 4,096 bindings.
 
 Run `pnpm install` to migrate between formats or install packages from the edited lockfile. During a format migration, callers of `converge` supply both workspace configurations and all final manifests so the installed format and its resolution settings stay together.
 

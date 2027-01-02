@@ -12,10 +12,7 @@ pub(crate) use selectors::{selector, split_override};
 
 use crate::{
     WorkspaceConfig,
-    model::manifest::{
-        native_strict_range, npm_range_grammar, npm_range_membership, npm_range_valid,
-        npm_version_valid,
-    },
+    model::manifest::{NpmRange, native_strict_range, npm_range_membership, npm_version_valid},
 };
 pub(crate) use peers::{V13Peers, context_tokens, link_path_peer_id, peer_cycles, suffix_tokens};
 use suffix::trailing_group;
@@ -126,29 +123,19 @@ pub(crate) fn is_dist_tag(selector: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-!~*'()".contains(&c))
 }
 
-/// A recorded tag can witness its own importer pin, including a self-alias with a bare version.
-pub(crate) fn recorded_tag_alias(name: &str, specifier: &str, reference: &str) -> bool {
-    recorded_tag_alias_for(name, specifier, reference, None)
-}
-
-fn recorded_tag_alias_for(
+/// Only a resolved alias can witness a tag or a wildcard pinned to a prerelease.
+/// A runner that reads `npm:1` as an own-name range has no alias to witness.
+pub(crate) fn recorded_alias(
     name: &str,
     specifier: &str,
     reference: &str,
-    configuration: Option<&WorkspaceConfig>,
+    config: &WorkspaceConfig,
 ) -> bool {
-    alias(specifier).is_some_and(|(target, selector)| {
-        is_dist_tag(selector)
-            && !configuration.map_or_else(
-                || selector.parse::<node_semver::Range>().is_ok(),
-                |config| config.valid_registry_range(selector),
-            )
-            && version_from_pin(name, target, package_key(reference)).is_some_and(|v| {
-                configuration.map_or_else(
-                    || v.parse::<node_semver::Version>().is_ok(),
-                    |config| config.valid_version(v),
-                )
-            })
+    let effective = pinned_specifier(specifier, reference, Some(config));
+    alias(effective).is_some_and(|(target, selector)| {
+        (selector == "*" || is_dist_tag(selector) && !config.valid_registry_range(selector))
+            && version_from_pin(name, target, package_key(reference))
+                .is_some_and(|v| config.valid_version(v))
     })
 }
 
@@ -163,12 +150,49 @@ pub(crate) fn pinned_specifier<'a>(
         return config.registry_specifier(specifier);
     }
     if let Some(range) = specifier.strip_prefix("npm:")
+        && !package_key(pin).contains('@')
         && range.parse::<node_semver::Range>().is_ok()
         && package_key(pin).parse::<node_semver::Version>().is_ok()
     {
         range
     } else {
         specifier
+    }
+}
+
+impl crate::RunnerSemantics<'_> {
+    pub(super) fn valid_range(self, range: &str) -> bool {
+        if let Some(syntax) = self.npm_range_syntax() {
+            NpmRange::parse_with_syntax(range, syntax).is_some()
+        } else if self.strict_native_semver_ranges() {
+            native_strict_range(range).is_some()
+        } else {
+            range.parse::<node_semver::Range>().is_ok()
+        }
+    }
+
+    pub(super) fn valid_version(self, version: &str) -> bool {
+        if self.npm_range_syntax().is_some() {
+            npm_version_valid(version)
+        } else {
+            version.parse::<node_semver::Version>().is_ok()
+        }
+    }
+
+    pub(super) fn version_matches(self, range: &str, version: Option<&str>) -> bool {
+        if self.npm_range_syntax().is_some() {
+            version.and_then(|v| npm_range_membership(range, v, self)) == Some(true)
+        } else if self.strict_native_semver_ranges() {
+            native_strict_range(range)
+                .zip(version.and_then(|v| v.parse::<node_semver::Version>().ok()))
+                .is_some_and(|(range, version)| range.satisfies(&version))
+        } else {
+            matches_version(range, version)
+        }
+    }
+
+    pub(super) fn implicit_workspace_selector(self, selector: &str) -> bool {
+        is_dist_tag(selector) || self.valid_range(selector)
     }
 }
 
@@ -188,25 +212,11 @@ impl WorkspaceConfig {
     }
 
     pub(crate) fn valid_range(&self, range: &str) -> bool {
-        if npm_range_grammar(self) {
-            npm_range_valid(range, self)
-        } else if self.runner_semantics().strict_native_semver_ranges() {
-            native_strict_range(range).is_some()
-        } else {
-            range.parse::<node_semver::Range>().is_ok()
-        }
+        self.runner_semantics().valid_range(range)
     }
 
     pub(crate) fn version_matches(&self, range: &str, version: Option<&str>) -> bool {
-        if npm_range_grammar(self) {
-            version.and_then(|v| npm_range_membership(range, v, self)) == Some(true)
-        } else if self.runner_semantics().strict_native_semver_ranges() {
-            native_strict_range(range)
-                .zip(version.and_then(|v| v.parse::<node_semver::Version>().ok()))
-                .is_some_and(|(range, version)| range.satisfies(&version))
-        } else {
-            matches_version(range, version)
-        }
+        self.runner_semantics().version_matches(range, version)
     }
 
     /// Registry range parsing follows the resolver's loose native grammar,
@@ -216,11 +226,7 @@ impl WorkspaceConfig {
     }
 
     pub(crate) fn valid_version(&self, version: &str) -> bool {
-        if npm_range_grammar(self) {
-            npm_version_valid(version)
-        } else {
-            version.parse::<node_semver::Version>().is_ok()
-        }
+        self.runner_semantics().valid_version(version)
     }
 
     pub(crate) fn catalog_specifier<'a>(
@@ -299,12 +305,16 @@ pub(crate) fn retains_interpreted_release(
 ) -> bool {
     let same = recorded == Some(specifier);
     if reference.starts_with("link:") {
-        return same;
+        // Local references require the workspace's directory and runner policy.
+        return false;
     }
-    if same && recorded_tag_alias_for(name, specifier, reference, Some(config)) {
+    if same && recorded_alias(name, specifier, reference, config) {
         return true;
     }
     if range == "*"
+        && config
+            .runner_semantics()
+            .accepts_wildcard_prerelease(specifier)
         && version_from_pin(name, name, package_key(reference))
             .is_some_and(|v| config.valid_version(v))
     {
@@ -348,9 +358,14 @@ pub(crate) fn range_accepts(
 }
 
 pub(crate) fn version_from_pin<'a>(name: &str, target: &str, pin: &'a str) -> Option<&'a str> {
-    pin.strip_prefix(target)
-        .and_then(|suffix| suffix.strip_prefix('@'))
-        .or_else(|| (name == target).then_some(pin))
+    // Check the name before passing a locator to a version parser. A package
+    // named "1.2.0" can otherwise look like a bare version in loose grammars.
+    if let Some((package, locator)) = package_parts(pin)
+        && !package.contains(':')
+    {
+        return (package == target).then_some(locator);
+    }
+    (name == target).then_some(pin)
 }
 
 #[cfg(test)]
@@ -374,6 +389,21 @@ mod tests {
             Some(("local", "1.0.0"))
         );
         assert!(package_parts("link:vendor/local").is_none());
+    }
+
+    #[test]
+    fn a_link_cannot_prove_a_registry_release_even_for_an_unchanged_request() {
+        let config = WorkspaceConfig::default();
+        for request in ["^1", "*", "next", "npm:other@^1"] {
+            assert!(!retains_declared_release(
+                "lib",
+                request,
+                request,
+                "link:lib",
+                Some(request),
+                &config
+            ));
+        }
     }
 
     #[test]

@@ -50,6 +50,100 @@ fn installed_package(parent: &Path, name: &str) -> (std::path::PathBuf, Value) {
 
 #[test]
 #[ignore = "requires PNPM_BIN and tar"]
+fn convergence_keeps_pnpms_deduplication_below_an_auto_installed_peer() {
+    if pnpm_version() < &(12, 31, 0).into() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let store = root.join("store");
+    with_registry(
+        vec![
+            json!({"name":"leaf","version":"1.0.0"}),
+            json!({"name":"leaf","version":"1.1.0"}),
+            json!({"name":"bumper","version":"1.0.0","dependencies":{"leaf":"1.0.0"}}),
+            json!({"name":"bumper","version":"2.0.0","dependencies":{"leaf":"1.1.0"}}),
+            json!({"name":"wrapper","version":"1.0.0","dependencies":{"leaf":"^1"}}),
+            json!({"name":"engine","version":"1.0.0","dependencies":{"wrapper":"1.0.0"}}),
+            json!({"name":"plugin","version":"1.0.0","peerDependencies":{"engine":"1.0.0"}}),
+        ],
+        root,
+        |registry| {
+            for format in ["v9", "v13"] {
+                let dir = root.join(format);
+                let settings = json!({"registry":registry,"packages":["a","b"],"minimumReleaseAge":0,
+                    "lockfile":{"format":format},"autoDedupe":true});
+                for name in ["a", "b"] {
+                    fs::create_dir_all(dir.join(name)).unwrap();
+                }
+                fs::write(
+                    dir.join("pnpm-workspace.yaml"),
+                    serde_saphyr::to_string(&settings).unwrap(),
+                )
+                .unwrap();
+                fs::write(dir.join("package.json"), r#"{"private":true}"#).unwrap();
+                let install = |frozen| native_install(&dir, &store, registry, frozen);
+                let bump = |version: &str| {
+                    let manifest = json!({"name":"b","dependencies":{"bumper":version}});
+                    fs::write(dir.join("b/package.json"), manifest.to_string()).unwrap();
+                    manifest
+                };
+                let before = bump("1.0.0");
+                fs::write(dir.join("a/package.json"), r#"{"name":"a"}"#).unwrap();
+                install(false);
+                // The newly installed peer can reuse the existing leaf.
+                fs::write(
+                    dir.join("a/package.json"),
+                    r#"{"name":"a","dependencies":{"plugin":"1.0.0"}}"#,
+                )
+                .unwrap();
+                let base = install(false);
+                assert_eq!(
+                    base.project().unwrap()["snapshots"]["wrapper@1.0.0"]["dependencies"]["leaf"],
+                    "1.0.0"
+                );
+                let after = bump("2.0.0");
+                let native = install(false);
+                let config = cfg(&settings);
+                let result = converge(
+                    &base,
+                    &native,
+                    &[ManifestChange {
+                        importer: "b",
+                        before: Some(&before),
+                        after: Some(&after),
+                    }],
+                    ConvergeOptions {
+                        configuration: Some(&config),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                fs::write(
+                    dir.join("pnpm-lock.yaml"),
+                    result.to_yaml(Default::default()).unwrap(),
+                )
+                .unwrap();
+                let frozen = install(true);
+                assert!(
+                    frozen.project().unwrap()["packages"]
+                        .get("leaf@1.0.0")
+                        .is_none()
+                );
+                for parent in ["wrapper@1.0.0", "bumper@2.0.0"] {
+                    assert_eq!(
+                        frozen.project().unwrap()["snapshots"][parent]["dependencies"]["leaf"],
+                        "1.1.0"
+                    );
+                }
+                assert!(install(false).documents_equal(&frozen));
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires PNPM_BIN and tar"]
 fn compatible_auto_peers_in_new_subtrees_install_the_existing_provider_and_its_children() {
     let version = pnpm_version();
     let tmp = tempfile::tempdir().unwrap();

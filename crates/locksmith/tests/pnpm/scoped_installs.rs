@@ -1,7 +1,9 @@
 //! Differential merge, repair and convergence of independent workspace edits.
 use super::{
     cfg,
-    generated_installs::{native_install, with_registry},
+    generated_installs::{
+        compact_settings, native_install, recover_native, with_registry, write_workspace,
+    },
     override_tie_break,
 };
 use locksmith::{
@@ -9,7 +11,7 @@ use locksmith::{
     MergeTarget, OverrideTieBreak, RepairContext, converge, merge, repair,
 };
 use proptest::prelude::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
 #[path = "../support/graph/scopes.rs"]
@@ -17,26 +19,14 @@ mod scopes;
 use scopes::{Scope, ScopedGraph};
 
 /// pnpm 9 reads workspace overrides from the root manifest and peer settings from .npmrc.
-fn prepare(dir: &Path, graph: &ScopedGraph, scopes: &[Scope], registry: &str) {
-    fs::create_dir_all(dir).unwrap();
-    let mut config = graph.configuration();
+fn prepare(dir: &Path, graph: &ScopedGraph, scopes: &[Scope], registry: &str, mut config: Value) {
     config["packages"] = json!(["apps/*"]);
     config["registry"] = registry.into();
     config["minimumReleaseAge"] = 0.into();
     config["hoist"] = false.into();
-    for (name, mut manifest) in graph.manifests(scopes) {
-        let path = dir.join(&name);
-        fs::create_dir_all(&path).unwrap();
-        if name == "." {
-            manifest["pnpm"]["overrides"] = config["overrides"].clone();
-        }
-        fs::write(path.join("package.json"), manifest.to_string()).unwrap();
-    }
-    fs::write(
-        dir.join("pnpm-workspace.yaml"),
-        serde_saphyr::to_string(&config).unwrap(),
-    )
-    .unwrap();
+    let mut manifests = graph.manifests(scopes);
+    manifests.get_mut(".").unwrap()["pnpm"]["overrides"] = config["overrides"].clone();
+    write_workspace(dir, &manifests, &config);
     if super::pnpm_version().major() == 9 {
         let auto_install = graph.auto_install;
         let npmrc = format!(
@@ -132,7 +122,13 @@ struct Workspace<'a> {
 impl Workspace<'_> {
     fn fresh(&self, name: &str, layout: &[Scope]) -> Lockfile {
         let dir = self.root.join(name);
-        prepare(&dir, self.graph, layout, self.registry);
+        prepare(
+            &dir,
+            self.graph,
+            layout,
+            self.registry,
+            self.graph.configuration(),
+        );
         native_install(&dir, &self.root.join("store"), self.registry, false)
     }
 
@@ -172,6 +168,18 @@ impl Workspace<'_> {
         self.graph
             .assert_declaration_groups(native.project().unwrap(), &checks);
         scopes::assert_observations(native.project().unwrap(), checks.clone());
+        let recovered = recover_native(&native, &manifests, &cfg(&self.graph.configuration()));
+        self.verify("recovered", &recovered, layout, &native, &checks);
+        if let Some(config) = compact_settings(self.graph.configuration()) {
+            // Resolve the same layout directly in v13. Compare peer identities
+            // against this installation and node lookups against the same scopes.
+            let dir = self.root.join("witness-v13");
+            prepare(&dir, self.graph, layout, self.registry, config.clone());
+            let compact = native_install(&dir, &self.root.join("store"), self.registry, false);
+            assert_eq!(compact.project().unwrap()["lockfileVersion"], "13.0");
+            let recovered = recover_native(&compact, &manifests, &cfg(&config));
+            self.verify("recovered-v13", &recovered, layout, &compact, &checks);
+        }
         (native, checks)
     }
 
@@ -195,7 +203,18 @@ impl Workspace<'_> {
             assert_native_acyclic_graph(doc, fresh.project().unwrap(), checks, name);
         }
         let dir = self.root.join(name);
-        prepare(&dir, self.graph, layout, self.registry);
+        prepare(
+            &dir,
+            self.graph,
+            layout,
+            self.registry,
+            if doc["lockfileVersion"] == "13.0" {
+                compact_settings(self.graph.configuration())
+                    .unwrap_or_else(|| self.graph.configuration())
+            } else {
+                self.graph.configuration()
+            },
+        );
         let text = lock.to_yaml(FormatOptions::default()).unwrap();
         fs::write(dir.join("pnpm-lock.yaml"), &text).unwrap();
         native_install(&dir, &self.root.join("store"), self.registry, true);

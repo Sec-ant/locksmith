@@ -85,6 +85,28 @@ assert.deepEqual(emptyPlan.report.groups, []);
   assert.equal(update.report.strategy, 'stable');
   await assert.rejects(api.planConvergence(original, upgraded, edits, {strategy: 'unknown'}), {code: 'INVALID_DOCUMENT'});
 }
+{
+  // A lockfile-only update can be the entire fix for a transitive dependency.
+  const release = version => JSON.stringify({
+    lockfileVersion: '13.0',
+    projects: { '.': { dependencies: { wrapper: '1.0.0' } } },
+    packages: {
+      'wrapper@1.0.0': { integrity: 'sha512-wrapper', dependencies: { child: version } },
+      ['child@' + version]: { integrity: 'sha512-child' },
+    },
+  });
+  const baseline = release('1.0.0');
+  const fixed = release('1.0.1');
+  const manifest = { dependencies: { wrapper: '1.0.0' } };
+  const changes = [{ importer: '.', before: manifest, after: manifest }];
+  for (const options of [{}, { keepInstalled: [{ importer: '.', name: 'wrapper' }] }]) {
+    const plan = await api.planConvergence(baseline, fixed, changes, options);
+    assert.equal(await converge(baseline, fixed, changes, options), plan.yaml);
+    const project = await (await parse(plan.yaml)).document('project');
+    assert.equal(project.snapshots['wrapper@1.0.0'].dependencies.child, '1.0.1');
+    assert.equal(plan.report.converged.versionChanges, 1);
+  }
+}
 
 assert.equal(await repair(yaml, context), yaml);
 const hookDigest = 'sha256-active';
