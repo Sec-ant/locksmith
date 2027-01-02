@@ -46,7 +46,7 @@ pub struct ConvergeOptions<'a> {
     /// When omitted, combining two locked peer contexts requires their snapshot
     /// keys to determine a unique identity for the resulting linked peers.
     pub configuration: Option<&'a crate::WorkspaceConfig>,
-    /// Final patch contents keyed by their workspace-relative paths for pnpm migrations.
+    /// Final patch contents by workspace-relative path for migrations and patch pruning.
     pub patches: Option<&'a BTreeMap<String, String>>,
     /// Baseline importer IDs reconstructed from the lockfile. Their before manifests
     /// contain pnpm's recorded effective specifiers. Other manifests contain authored declarations.
@@ -1061,6 +1061,28 @@ fn converge_migration(
             "pnpm migration requires every final workspace manifest",
         ));
     }
+    use crate::model::patch;
+    // When a migration also prunes a patch, its old body cannot be
+    // reused without the patch. Exclude dependent snapshots as well so
+    // that even an unchanged parent takes its edges from the installation.
+    let mut baseline = std::borrow::Cow::Borrowed(baseline);
+    if patch::removed_unused(before, after, original, installed) {
+        let index = patch::index(installed, Some(after));
+        let excluded = graph::affected_by(original, |key| {
+            patch::hash_in_key(key).is_some()
+                && patch::desired_hash_with_index(key, installed, [original; 4], &index) == Ok(None)
+        });
+        if !excluded.is_empty() {
+            let project = baseline
+                .to_mut()
+                .document_mut(DocumentKind::Project)
+                .unwrap();
+            for key in excluded {
+                graph::remove_from_section(project, "snapshots", &key);
+            }
+        }
+    }
+    let baseline = baseline.as_ref();
     let empty_patches = BTreeMap::new();
     crate::resolve::converge_upgrade(
         baseline,
@@ -1086,6 +1108,7 @@ fn select<'base>(
     recovery: &mut InstalledRecovery<'base>,
 ) -> Result<Lockfile, LockfileError> {
     use crate::model::patch;
+    use projection::ProjectionError::{MixedPeers, PrunedPatches};
     let mut source = std::borrow::Cow::Borrowed(baseline);
     let mut corrected_patches = false;
     if let (Some(config), Some(contents), Some(base), Some(installed)) = (
@@ -1148,7 +1171,7 @@ fn select<'base>(
             Err(projection::ProjectionError::Input(error)) => return Err(error),
             // A stale patch changes the identity of every instance to which
             // it applies. Restore independent closures on the checked installation.
-            Ok(_) | Err(projection::ProjectionError::MixedPeers) => {
+            Ok(_) | Err(MixedPeers | PrunedPatches) => {
                 let (lock, complete) =
                     installed::select(&checked, candidate, inputs, after, options, None)?;
                 recovery.selected_install =
@@ -1174,7 +1197,7 @@ fn select<'base>(
         (&mut evidence, &mut recovery.reselect),
     ) {
         Ok(result) => Some(result),
-        Err(projection::ProjectionError::MixedPeers) => None,
+        Err(MixedPeers | PrunedPatches) => None,
         Err(projection::ProjectionError::Input(LockfileError::Conflicts(conflicts)))
             if evidence == Some(NativeEvidence::InstalledScope)
                 || (evidence.is_none()

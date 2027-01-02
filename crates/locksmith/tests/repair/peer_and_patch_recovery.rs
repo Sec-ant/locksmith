@@ -359,7 +359,7 @@ fn repair_v13(
     parents: &[&Lockfile],
 ) -> Result<Lockfile, LockfileError> {
     let config = WorkspaceConfig::from_pnpm_version(
-        &json!({"lockfile":{"format":"v13"}}),
+        &json!({"lockfile":{"format":"v13"},"dedupePeers":doc["settings"]["dedupePeers"] == true}),
         &"12.31.0".parse().unwrap(),
     )
     .unwrap();
@@ -374,6 +374,56 @@ fn repair_v13(
             no_orphans: false,
         },
     )
+}
+
+#[test]
+fn v13_a_late_consumer_remembers_a_sibling_variant_was_recovered() {
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"engine":"1.0.0","plugin":"1.0.0","outer":"1.0.0"}}),
+        ),
+        (
+            "other".into(),
+            json!({"dependencies":{"engine":"2.0.0","plugin":"1.0.0"}}),
+        ),
+    ]);
+    let full = json!({
+        "lockfileVersion":"13.0","settings":{"dedupePeers":true},"projects":manifests,
+        "packages":{
+            "outer@1.0.0":{"integrity":"sha512-outer","dependencies":{
+                "bridge":"1.0.0","engine":"3.0.0","host":"1.0.0","plugin":"1.0.0"}},
+            "bridge@1.0.0":{"integrity":"sha512-bridge","dependencies":{
+                "host":"1.0.0","plugin":{"version":"1.0.0","with":{"engine":"3.0.0"}}}},
+            "engine@1.0.0":{"integrity":"sha512-one"},
+            "engine@2.0.0":{"integrity":"sha512-two"},
+            "engine@3.0.0":{"integrity":"sha512-three"},
+            "host@1.0.0":{"integrity":"sha512-host","peerDependencies":{"engine":{"specifier":"*","optional":true}},
+                "snapshots":[{},{"peerDependencies":{"engine":{"version":"3.0.0"}}}]},
+            PLUGIN:{"integrity":"sha512-plugin","peerDependencies":{"engine":"*","host":{"specifier":"*","optional":true}},
+                "snapshots":[
+                    {"peerDependencies":{"engine":{"version":"1.0.0"}}},
+                    {"peerDependencies":{"engine":{"version":"2.0.0"}}},
+                    {"peerDependencies":{"engine":{"version":"3.0.0"},"host":{"version":"1.0.0"}}}
+                ]}
+        }
+    });
+    let parent = parse_branch(&full);
+    let mut damaged = without_plugin_variant(full, Some(0));
+    damaged["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("outer@1.0.0");
+    // With outer missing, bridge supplies its bare host to the detached
+    // third plugin. dedupePeers keeps the plugin key unchanged.
+    let host = |lock: &Lockfile| {
+        lock.project().unwrap()["snapshots"]["plugin@1.0.0(engine@3.0.0)(host@1.0.0)"]["optionalDependencies"]["host"].clone()
+    };
+    assert_eq!(host(&parent), "1.0.0(engine@3.0.0)");
+    assert_eq!(host(&parse_branch(&damaged)), "1.0.0");
+    let repaired = repair_v13(&damaged, &manifests, &[&parent]).unwrap();
+    assert_eq!(host(&repaired), host(&parent));
+    assert!(repaired.documents_equal(&parent));
 }
 
 #[test]

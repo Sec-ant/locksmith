@@ -19,6 +19,7 @@ pub(super) use rules::{check_installed_rules_with_patches, override_names};
 /// Combining inputs may require incompatible identities even when each input is valid.
 pub(super) enum ProjectionError {
     MixedPeers,
+    PrunedPatches,
     Input(LockfileError),
 }
 
@@ -158,6 +159,11 @@ pub(super) fn apply(
         .clone_from(&after.resolution.package_extensions);
     expected.catalogs.clone_from(&after.catalogs);
     expected.overrides.clone_from(&after.overrides);
+    let pruned = patch::removed_unused(before, after, base, donor)
+        && patch::matches_workspace(donor, after, patches.unwrap_or(&BTreeMap::new()))?;
+    if pruned {
+        expected.patches.clone_from(&after.patches);
+    }
     let same_settings = base["settings"] == donor["settings"]
         || inferred && after.equivalent_recorded_settings(base, donor)?;
     if !expected.same_resolution_configuration(after) || !same_settings {
@@ -174,6 +180,12 @@ pub(super) fn apply(
         None => rules::CatalogEvidence::new(docs, configs)?,
     };
     let header = override_header(docs, configs, root, changes_overrides)?;
+    // A removed patch is unused in the installation, but the baseline
+    // can still depend on it. Start with the checked installation and
+    // restore only subgraphs that do not carry a patched instance.
+    if pruned {
+        return Err(ProjectionError::PrunedPatches);
+    }
     let names = if changes_overrides {
         rules::override_names(docs)
     } else {

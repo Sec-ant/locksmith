@@ -62,6 +62,9 @@ pub(super) struct Evidence<'a> {
     // the package before recovering the corresponding snapshot and bindings.
     instances: HashMap<String, HashMap<String, pin::SnapshotKey<String>>>,
     pending_compact: HashMap<&'a str, Vec<&'a graph::CompactReference>>,
+    // A later traversal can expose another consumer of a release whose
+    // missing variant was identified before restoring its ancestor.
+    recovered_compact: HashSet<String>,
     directories: resolve::directories::Inputs<'a>,
     rules: OnceCell<manifest::Overrides<'a>>,
     snapshot_releases: OnceCell<Vec<(&'a Value, HashSet<&'a str>)>>,
@@ -78,6 +81,7 @@ impl<'a> Evidence<'a> {
             context,
             instances: HashMap::new(),
             pending_compact: HashMap::new(),
+            recovered_compact: HashSet::new(),
             directories,
             rules: OnceCell::new(),
             snapshot_releases: OnceCell::new(),

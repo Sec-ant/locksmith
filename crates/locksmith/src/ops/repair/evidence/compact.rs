@@ -335,29 +335,27 @@ impl<'a> Evidence<'a> {
     }
 
     pub(in crate::ops::repair) fn qualify(
-        &self,
+        &mut self,
         result: &mut Cow<'_, Value>,
         restored: &mut graph::PeerSelections,
         gaps: &[&graph::CompactReference],
     ) -> Result<(), LockfileError> {
-        let mut recovered = std::collections::HashSet::new();
         // Repair ordinary pins before the peers that inherit them.
         for peers in [false, true] {
             let group = gaps
                 .iter()
                 .copied()
                 .filter(|gap| (gap.group == "peerDependencies") == peers);
-            self.qualify_group(result, restored, group, &mut recovered)?;
+            self.qualify_group(result, restored, group)?;
         }
         Ok(())
     }
 
     fn qualify_group<'g>(
-        &self,
+        &mut self,
         result: &mut Cow<'_, Value>,
         restored: &mut graph::PeerSelections,
         gaps: impl Iterator<Item = &'g graph::CompactReference>,
-        recovered: &mut std::collections::HashSet<String>,
     ) -> Result<(), LockfileError> {
         let doc = result.as_ref();
         let current = View {
@@ -465,7 +463,8 @@ impl<'a> Evidence<'a> {
             if let Some(key) = selected {
                 let missing = original["snapshots"].get(key.as_str()).is_none();
                 if missing {
-                    recovered.insert(key.package().as_str().to_owned());
+                    self.recovered_compact
+                        .insert(key.package().as_str().to_owned());
                 }
                 let reference = if pin::package_or_link(raw) == key.package().as_str() {
                     key.into_string()
@@ -486,7 +485,7 @@ impl<'a> Evidence<'a> {
             // A missing variant can change the first ancestor selected by a
             // peer cycle. Revisit a surviving provider edge only if its own
             // release lost a variant in this repair.
-            if !direct && !recovered.contains(pin::package_key(&gap.id)) {
+            if !direct && !self.recovered_compact.contains(pin::package_key(&gap.id)) {
                 continue;
             }
             let (section, id, group, name) = (gap.section, &gap.id, gap.group, &gap.name);

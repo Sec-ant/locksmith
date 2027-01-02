@@ -1313,7 +1313,7 @@ impl Lockfile {
 }
 
 impl WorkspaceConfig {
-    /// Whether convergence needs to reconcile the installed bootstrap graph and patch records.
+    /// Whether convergence needs to reconcile the installed bootstrap graph or lockfile format.
     #[must_use]
     pub fn requires_bootstrap_reconciliation(
         &self,
@@ -1323,14 +1323,6 @@ impl WorkspaceConfig {
     ) -> bool {
         self.changes_pnpm_version(after)
             || baseline.project().map(schema::is_v13) != candidate.project().map(schema::is_v13)
-            || self.patches != after.patches
-                && self.runner_semantics().prunes_unused_rules()
-                && baseline
-                    .project()
-                    .zip(candidate.project())
-                    .is_some_and(|(base, installed)| {
-                        patch::removed_unused(self, after, base, installed)
-                    })
             || self.config_dependencies != after.config_dependencies
             || baseline.recorded_pnpm_version() != candidate.recorded_pnpm_version()
             || !after.matches_config_dependencies(baseline.environment())

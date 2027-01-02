@@ -703,8 +703,8 @@ pub(crate) fn matches_workspace(
                 || matches(crate::PatchEncoding::Sha256)?))
 }
 
-/// A pruned header can be reconciled like a runner migration if none of
-/// the installed packages would have selected a different patch before.
+/// Pruning can drop selectors only when every installed package still
+/// selects the same patch under both sets of rules.
 pub(crate) fn removed_unused(
     before: &crate::WorkspaceConfig,
     after: &crate::WorkspaceConfig,
@@ -715,7 +715,8 @@ pub(crate) fn removed_unused(
         return false;
     };
     let kept = after.patches.as_ref();
-    if old.len() <= kept.map_or(0, BTreeMap::len)
+    if !after.runner_semantics().prunes_unused_rules()
+        || old.len() <= kept.map_or(0, BTreeMap::len)
         || !kept
             .into_iter()
             .flatten()
