@@ -1,29 +1,29 @@
 class Locksmith < Formula
   desc "Merge, converge, repair, validate, and inspect pnpm lockfiles"
   homepage "https://github.com/Sec-ant/locksmith"
-  version "0.6.6"
+  version "0.6.7"
 
   on_macos do
     on_arm do
-      url "https://github.com/Sec-ant/locksmith/releases/download/v0.6.6/locksmith-aarch64-apple-darwin.tar.gz"
-      sha256 "902f5ac71ef999078097bcb0051749258fe5e981556a2509498ab940f4c95899"
+      url "https://github.com/Sec-ant/locksmith/releases/download/v0.6.7/locksmith-aarch64-apple-darwin.tar.gz"
+      sha256 "5ece5947c430003af75a507c3c0b9b12f72fab426877100fa919c5b97bbe7868"
     end
 
     on_intel do
-      url "https://github.com/Sec-ant/locksmith/releases/download/v0.6.6/locksmith-x86_64-apple-darwin.tar.gz"
-      sha256 "4217784d8021c9b9b6d728bd0e08fbc324ca8560e369d255b1144ecf758aa709"
+      url "https://github.com/Sec-ant/locksmith/releases/download/v0.6.7/locksmith-x86_64-apple-darwin.tar.gz"
+      sha256 "f8485d4ee681a4adc4de65a9acf9b0e9d9d686b0dd429cd8460d1916152d7c30"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/Sec-ant/locksmith/releases/download/v0.6.6/locksmith-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "754d1e9371fe7dcb6eb7b1d5f2040b34cfcbeb02d7edb7cae63f236178f87db3"
+      url "https://github.com/Sec-ant/locksmith/releases/download/v0.6.7/locksmith-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "72da9b90a5b7dfdc16d415c0d8e5621d13ee9cacc707e31e153e67a4094f5845"
     end
 
     on_intel do
-      url "https://github.com/Sec-ant/locksmith/releases/download/v0.6.6/locksmith-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "5001664292ea31a01dcd5d818cfecded36fae5d7a6d021fbee34f8289556f6ac"
+      url "https://github.com/Sec-ant/locksmith/releases/download/v0.6.7/locksmith-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "7f490f1ce7b2521afb5da801161f77cff218f3b2f69c4efc7b98a0d1c7be082a"
     end
   end
 
