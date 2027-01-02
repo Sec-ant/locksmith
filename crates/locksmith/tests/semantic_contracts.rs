@@ -2275,26 +2275,37 @@ fn v13_a_new_nested_provider_beats_an_older_parent_with_both_variants() {
         .as_array_mut()
         .unwrap()
         .remove(0);
-    let text = doc.to_string();
-    let current = Lockfile::parse(&text).unwrap();
     let config = WorkspaceConfig::from_pnpm_version(
         &json!({"resolvePeersFromWorkspaceRoot":false}),
         &"13.0.0-alpha.0".parse().unwrap(),
     )
     .unwrap();
-    let repaired = repair(
-        &text,
-        &RepairContext {
-            manifests: &peer_manifests(&current),
-            configuration: &config,
-            patches: &BTreeMap::new(),
-            parents: &[(&parent, &config)],
-            registry: None,
-            no_orphans: false,
-        },
-    )
-    .unwrap();
-    assert_eq!(repaired.to_yaml(Default::default()).unwrap(), text);
+    // A project without a visible host has no evidence to displace
+    // the current card either. The remaining peer is supplied below it.
+    for visible in [true, false] {
+        if !visible {
+            doc["projects"]["apps/aa-seed"]["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("host");
+        }
+        let text = doc.to_string();
+        let current = Lockfile::parse(&text).unwrap();
+        current.validate(Default::default()).unwrap();
+        let repaired = repair(
+            &text,
+            &RepairContext {
+                manifests: &peer_manifests(&current),
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[(&parent, &config)],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(repaired.to_yaml(Default::default()).unwrap(), text);
+    }
 }
 
 #[test]
