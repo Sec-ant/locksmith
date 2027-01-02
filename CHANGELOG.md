@@ -1,3 +1,22 @@
+## 0.6.7 (2027-01-02)
+
+### Fixes
+
+- Record and check the original catalog declaration for linked packages on pnpm 12.26 and later.
+- Write compact v13 peer selectors so repeated paths to a shared provider can fit within pnpm's selector limits.
+- Allow pnpm 12.31 to prune unrelated permissions in workspaces with direct links outside the configured root.
+- Keep independent child versions when restoring a required peer or a shared provider under `autoDedupe` and update publication times from the final direct dependencies.
+- Preserve unrelated pins during convergence when a partial update would leave the old version in use despite `autoDedupe`.
+- Preserve live transitive updates when an unrelated, newly installed orphan has a dangling snapshot reference.
+- Check the runner's interpretation of numeric npm aliases and the recorded package name before reusing a version.
+- Resolve registry tags even when an invalid version key has the same name, and reject manifests whose version differs from the selected release.
+- Keep large numeric versions eligible during registry tag fallback and avoid rejecting stable wildcard picks because of invalid prerelease dates.
+- Recover missing pnpm v13 packages, individual peer instances and injected directories from compatible parent lockfiles. Keep each workspace's selected providers and report conflicts for the same reference. Read catalog ranges stored as scalars for explicitly injected directories by pnpm versions before 12.30.
+- Recover missing package metadata and snapshots from agreeing parent lockfiles for injected workspace dependencies and explicit file catalogs, including aliases. Preserve valid catalog entries written by earlier pnpm versions during repair.
+- Keep a valid workspace link during `repair` and contextual `merge` even if another directory offers a higher matching version, and reselect links that fail the runner's range check. Preserve injected directories and their deduplicated links only when the recorded target matches the final workspace declaration.
+- Match pnpm's fresh and frozen workspace link checks for ranges such as `workspace:x` and `x` with `linkWorkspacePackages` enabled.
+- Prefer the canonical workspace version for exact selectors with large numeric components.
+
 ## 0.6.6 (2026-12-26)
 
 ### Features
