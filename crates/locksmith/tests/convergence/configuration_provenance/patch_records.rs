@@ -85,17 +85,27 @@ fn pruning_an_unused_patch_preserves_the_installed_release_in_an_unchanged_range
     // With a simultaneous runner migration the solver must still refuse
     // to reintroduce a release which needed the deleted patch.
     let next = WorkspaceConfig::from_pnpm_version(&json!({}), &"12.31.1".parse().unwrap()).unwrap();
-    let migrated = converge(
-        &baseline,
-        &installed,
-        &manifests,
-        ConvergeOptions {
-            baseline_configuration: Some(&before),
-            configuration: Some(&next),
-            ..Default::default()
-        },
-    );
-    assert!(migrated.unwrap().documents_equal(&installed));
+    let migrate = |base| {
+        converge(
+            base,
+            &installed,
+            &manifests,
+            ConvergeOptions {
+                baseline_configuration: Some(&before),
+                configuration: Some(&next),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(migrate(&baseline).documents_equal(&installed));
+
+    // If the old rule was already unused, its removal must not prevent
+    // reuse of a different, unpatched release of the same package.
+    let mut unused = make("1.0.1", "1.0.1");
+    unused["patchedDependencies"] = json!({"lib@1.0.0":hash});
+    let expected = parse(make("1.0.1", "1.0.1"));
+    assert!(migrate(&parse(unused)).documents_equal(&expected));
 }
 
 #[test]
