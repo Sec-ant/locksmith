@@ -120,16 +120,18 @@ fn only_transitive(
 ) -> bool {
     inputs.manifests.iter().all(|m| m.before == m.after)
         && base["importers"] == native["importers"]
-        && options
-            .baseline_configuration
+        && inputs
+            .pruned_baseline
+            .or(options.baseline_configuration)
             .is_none_or(|c| c.same_resolution_configuration(config))
+        && (inputs.pruned_baseline.is_some()
+            || base["patchedDependencies"] == native["patchedDependencies"])
         && crate::model::schema::same_override_order(base, native)
         && [
             "lockfileVersion",
             "overrides",
             "packageExtensionsChecksum",
             "pnpmfileChecksum",
-            "patchedDependencies",
             "catalogs",
             "settings",
             "ignoredOptionalDependencies",

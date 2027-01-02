@@ -73,6 +73,7 @@ impl ConvergeOptions<'_> {
 
 #[derive(Clone, Copy)]
 struct ChangeSet<'a> {
+    pruned_baseline: Option<&'a crate::WorkspaceConfig>,
     projects: &'a crate::resolve::WorkspaceProjects<'a>,
     keep_installed: &'a BTreeSet<(String, String)>,
     hook: Option<&'a crate::resolve::published::HookWitness<'a>>,
@@ -317,7 +318,9 @@ impl<'a> Convergence<'a> {
         } else {
             None
         };
+        let pruned = patch_header::pruned_baseline(baseline, candidate, options)?;
         let inputs = ChangeSet {
+            pruned_baseline: pruned.as_ref(),
             keep_installed: &keep_installed,
             projects: &crate::resolve::WorkspaceProjects::new(
                 changes
@@ -1066,7 +1069,7 @@ fn converge_migration(
     // reused without the patch. Exclude dependent snapshots as well so
     // that even an unchanged parent takes its edges from the installation.
     let mut baseline = std::borrow::Cow::Borrowed(baseline);
-    if patch::removed_unused(before, after, original, installed) {
+    if inputs.pruned_baseline.is_some() {
         let index = patch::index(installed, Some(after));
         let excluded = graph::affected_by(original, |key| {
             patch::hash_in_key(key).is_some()
@@ -1449,6 +1452,7 @@ mod finishing_contracts {
                 ..Default::default()
             },
             ChangeSet {
+                pruned_baseline: None,
                 projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
@@ -1496,6 +1500,7 @@ mod finishing_contracts {
             ..Default::default()
         };
         let inputs = ChangeSet {
+            pruned_baseline: None,
             projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
             hook: None,
             manifests: &[],
@@ -1586,6 +1591,7 @@ mod finishing_contracts {
                 ..Default::default()
             },
             ChangeSet {
+                pruned_baseline: None,
                 projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
@@ -1624,6 +1630,7 @@ mod finishing_contracts {
                 &incompatible,
                 ConvergeOptions::default(),
                 ChangeSet {
+                    pruned_baseline: None,
                     projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                     hook: None,
                     manifests: &[],
@@ -1656,6 +1663,7 @@ mod finishing_contracts {
                 ..Default::default()
             },
             ChangeSet {
+                pruned_baseline: None,
                 projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
@@ -1686,6 +1694,7 @@ mod finishing_contracts {
             &incompatible,
             ConvergeOptions::default(),
             ChangeSet {
+                pruned_baseline: None,
                 projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],
@@ -1720,6 +1729,7 @@ mod finishing_contracts {
             &candidate,
             ConvergeOptions::default(),
             ChangeSet {
+                pruned_baseline: None,
                 projects: &crate::resolve::WorkspaceProjects::new(std::iter::empty()),
                 hook: None,
                 manifests: &[],

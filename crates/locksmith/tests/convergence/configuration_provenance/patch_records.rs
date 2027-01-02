@@ -169,6 +169,51 @@ fn pruning_a_transitive_patch_preserves_an_independent_baseline_pin() {
 }
 
 #[test]
+fn pruning_an_unrelated_patch_does_not_undo_a_transitive_update() {
+    let runner = "12.31.0".parse().unwrap();
+    let before = WorkspaceConfig::from_pnpm_version(
+        &json!({"patchedDependencies":{"unused":"prune","rules":{"absent@1.0.0":"old.patch"}}}),
+        &runner,
+    )
+    .unwrap();
+    let after = WorkspaceConfig::from_pnpm_version(&json!({}), &runner).unwrap();
+    let graph = |leaf: &str| {
+        json!({
+            "lockfileVersion":"9.0",
+            "settings":{"autoInstallPeers":true,"excludeLinksFromLockfile":false},
+            "importers":{".":{"dependencies":{"wrapper":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{
+                "wrapper@1.0.0":{"resolution":{"integrity":"sha512-wrapper"}},
+                format!("leaf@{leaf}"):{"resolution":{"integrity":format!("sha512-{leaf}")}}
+            },
+            "snapshots":{"wrapper@1.0.0":{"dependencies":{"leaf":leaf}},format!("leaf@{leaf}"):{}}
+        })
+    };
+    let installed = parse(graph("1.1.0"));
+    let manifest = json!({"dependencies":{"wrapper":"1.0.0"}});
+    for (config, prune) in [(&after, false), (&before, true)] {
+        let mut old = graph("1.0.0");
+        if prune {
+            old["patchedDependencies"] =
+                json!({"absent@1.0.0":format!("{:x}", Sha256::digest(PREVIOUS_PATCH.as_bytes()))});
+        }
+        let baseline = parse(old);
+        let options = ConvergeOptions {
+            baseline_configuration: Some(config),
+            configuration: Some(&after),
+            ..Default::default()
+        };
+        let changes = [change(".", &manifest, &manifest)];
+        let result = converge(&baseline, &installed, &changes, options).unwrap();
+        assert!(
+            result.documents_equal(&installed),
+            "prune={prune}: {:?}",
+            result.project()
+        );
+    }
+}
+
+#[test]
 fn unused_pruning_cannot_drop_replace_or_add_an_active_patch() {
     let runner = "12.31.0".parse().unwrap();
     let config = |value| WorkspaceConfig::from_pnpm_version(&value, &runner).unwrap();

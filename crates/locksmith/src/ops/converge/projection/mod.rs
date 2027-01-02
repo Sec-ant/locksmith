@@ -152,24 +152,13 @@ pub(super) fn apply(
     {
         return Ok(None);
     }
-    let mut expected = before.clone();
+    let mut expected = inputs.pruned_baseline.unwrap_or(before).clone();
     expected
         .resolution
         .package_extensions
         .clone_from(&after.resolution.package_extensions);
     expected.catalogs.clone_from(&after.catalogs);
     expected.overrides.clone_from(&after.overrides);
-    let pruned = patch::removed_unused(before, after, base, donor)
-        && patch::matches_workspace(donor, after, patches.unwrap_or(&BTreeMap::new()))?;
-    if pruned {
-        expected.patches.clone_from(&after.patches);
-        // Without a runner pin, deleting the last structured rule also
-        // removes the encoding hint, even when flat paths remain. The
-        // installed header was verified against the surviving files above.
-        if after.pnpm_version.is_none() {
-            expected.patch_encoding = after.patch_encoding;
-        }
-    }
     let same_settings = base["settings"] == donor["settings"]
         || inferred && after.equivalent_recorded_settings(base, donor)?;
     if !expected.same_resolution_configuration(after) || !same_settings {
@@ -189,7 +178,7 @@ pub(super) fn apply(
     // A removed patch is unused in the installation, but the baseline
     // can still depend on it. Start with the checked installation and
     // restore only subgraphs that do not carry a patched instance.
-    if pruned {
+    if inputs.pruned_baseline.is_some() {
         return Err(ProjectionError::PrunedPatches);
     }
     let names = if changes_overrides {
