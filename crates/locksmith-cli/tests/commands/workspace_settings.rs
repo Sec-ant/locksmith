@@ -412,7 +412,12 @@ fn validate_detects_added_changed_and_removed_package_extensions() {
 
 #[test]
 fn pruning_a_removed_patch_checks_the_surviving_files_and_policies() {
-    for (grouped, id) in [(true, "."), (false, "."), (false, "apps/web")] {
+    for (grouped, keep_other, id) in [
+        (true, true, "."),
+        (false, true, "."),
+        (false, false, "."),
+        (false, false, "apps/web"),
+    ] {
         let repo = Repo::new();
         let rootless = id != ".";
         if rootless {
@@ -427,11 +432,16 @@ fn pruning_a_removed_patch_checks_the_surviving_files_and_policies() {
         manifest("1.0.0");
         let before = if grouped {
             json!({"unused":"prune","rules":{"lib@1.0.0":"old.patch","other":{"path":"other.patch","unused":"warn"}}})
+        } else if keep_other {
+            // Removing the only structured entry can leave a flat map of paths.
+            json!({"lib@1.0.0":{"path":"old.patch","unused":"prune"}, "other":"other.patch"})
         } else {
             json!({"lib@1.0.0":{"path":"old.patch","unused":"prune"}})
         };
         let after = if grouped {
             json!({"unused":"prune","rules":{"other":{"path":"other.patch","unused":"warn"}}})
+        } else if keep_other {
+            json!({"other":"other.patch"})
         } else {
             Value::Null
         };
@@ -455,7 +465,7 @@ fn pruning_a_removed_patch_checks_the_surviving_files_and_policies() {
         });
         let mut installed =
             json!({"lockfileVersion":"9.0","settings":original["settings"],"importers":{(id):{}}});
-        if grouped {
+        if keep_other {
             original["patchedDependencies"]["other"] = hash.into();
             installed["patchedDependencies"] = json!({"other":hash});
         }
@@ -486,7 +496,7 @@ fn pruning_a_removed_patch_checks_the_surviving_files_and_policies() {
         let result = repo.cmd(CLI, &["converge", "HEAD"]);
         assert!(result.status.success(), "{}", report(&result));
         assert_eq!(graph(&result.stdout), installed);
-        if grouped {
+        if keep_other {
             repo.write("other.patch", "changed");
             let result = repo.cmd(CLI, &["converge", "HEAD"]);
             assert!(!result.status.success() && report(&result).contains("other.patch"));

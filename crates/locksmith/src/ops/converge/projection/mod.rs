@@ -163,6 +163,12 @@ pub(super) fn apply(
         && patch::matches_workspace(donor, after, patches.unwrap_or(&BTreeMap::new()))?;
     if pruned {
         expected.patches.clone_from(&after.patches);
+        // Without a runner pin, deleting the last structured rule also
+        // removes the encoding hint, even when flat paths remain. The
+        // installed header was verified against the surviving files above.
+        if after.pnpm_version.is_none() {
+            expected.patch_encoding = after.patch_encoding;
+        }
     }
     let same_settings = base["settings"] == donor["settings"]
         || inferred && after.equivalent_recorded_settings(base, donor)?;
