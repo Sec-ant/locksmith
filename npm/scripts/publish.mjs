@@ -1,15 +1,16 @@
 // Publish the tested tarballs, with the entry package last. A rerun may find
 // packages already published by this release, including after a partial failure.
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 
+const exec = promisify(execFile);
 const registry = 'https://registry.npmjs.org';
 // Registry scanning typically takes five minutes and can exceed fifteen.
 // A bounded wait is resumable; it must not bypass a registry hold.
@@ -48,32 +49,42 @@ export async function published(pkg, version, lookup = fetch) {
 
 // The injected operations allow the publication ordering and failure behavior
 // to be tested without making any registry writes.
-export async function publishArtifacts({ platforms, root, version }, {
+export async function publishArtifacts(release, {
   inspect, publish, verifyInstall, now = () => performance.now(), sleep = delay,
   timeout = visibilityTimeout, interval = pollInterval, log = console.log,
 }) {
-  async function waitFor(pkg, allowMissing = false) {
+  const { platforms, root, version } = release;
+
+  async function waitFor(pkg, { allowMissing = false, onVisible } = {}) {
     const deadline = now() + timeout;
-    let announced = false;
+    let lastMessage;
     for (;;) {
+      let cause;
       try {
-        if (await inspect(pkg)) return true;
+        if (await inspect(pkg)) {
+          await onVisible?.();
+          return true;
+        }
         if (allowMissing) return false;
       } catch (error) {
         if (!(error instanceof TransientLookupError)) throw error;
+        cause = error;
       }
       const remaining = deadline - now();
-      if (remaining <= 0) throw new Error(`Timed out waiting for ${pkg.name}@${version} to become visible`);
-      if (!announced) {
-        log(`Waiting for exact registry metadata for ${pkg.name}@${version}`);
-        announced = true;
+      if (remaining <= 0) {
+        throw new Error(`Timed out waiting for ${pkg.name}@${version} to become visible`, { cause });
+      }
+      const message = cause?.message ?? `exact registry metadata for ${pkg.name}@${version}`;
+      if (lastMessage !== message) {
+        log(`Waiting for ${message}`);
+        lastMessage = message;
       }
       await sleep(Math.min(interval, remaining));
     }
   }
 
   async function ensureUploaded(pkg) {
-    if (await waitFor(pkg, true)) return;
+    if (await waitFor(pkg, { allowMissing: true })) return;
     try {
       await publish(pkg);
     } catch (cause) {
@@ -91,30 +102,58 @@ export async function publishArtifacts({ platforms, root, version }, {
   for (const pkg of platforms) await ensureUploaded(pkg);
   await Promise.all(platforms.map(pkg => waitFor(pkg)));
   await ensureUploaded(root);
-  await waitFor(root);
-  await verifyInstall(root);
+  // Registry version records and the index npm install reads can propagate
+  // separately. Keep fresh installs within the root visibility deadline.
+  await waitFor(root, { onVisible: () => verifyInstall(release) });
   log(`Verified fresh registry installation of ${root.name}@${version}`);
 }
 
-export async function verifyRegistryInstall(pkg, version, registryUrl = registry) {
+export async function verifyRegistryInstall({ root, platforms, version }, registryUrl = registry) {
   const dir = mkdtempSync(join(tmpdir(), 'locksmith-release-'));
   try {
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ private: true, dependencies: { [pkg.name]: version } }));
-    const args = ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--include=optional',
-      '--prefer-online', `--registry=${registryUrl}`, '--cache', join(dir, 'cache')];
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ private: true, dependencies: { [root.name]: version } }));
+    const args = [
+      'install', '--json', '--package-lock=true', '--lockfile-version=3', '--ignore-scripts',
+      '--no-audit', '--no-fund', '--include=optional', '--prefer-online',
+      `--registry=${registryUrl}`, '--cache', join(dir, 'cache'),
+    ];
     const npm = process.env.npm_execpath;
-    const child = spawn(npm ? process.execPath : 'npm', npm ? [npm, ...args] : args, {
-      cwd: dir, stdio: 'inherit', timeout: 180_000,
-    });
-    const [code] = await once(child, 'close');
-    if (code !== 0) throw new Error(`Fresh registry install exited with ${code}`);
-    const installed = join(dir, 'node_modules', pkg.name);
+    try {
+      await exec(npm ? process.execPath : 'npm', npm ? [npm, ...args] : args, { cwd: dir, timeout: 180_000 });
+    } catch (cause) {
+      let error;
+      try {
+        error = JSON.parse(cause.stdout).error;
+      } catch {
+        throw cause;
+      }
+      // This isolated project requests just the pinned release. Use npm's
+      // structured error code so the retry does not depend on its wording.
+      if (error?.code !== 'ETARGET') throw cause;
+      throw new TransientLookupError(`npm install to resolve ${root.name}@${version}`, { cause });
+    }
+
+    // npm can silently omit an optional dependency whose version is missing
+    // from the index. A fresh lock records even the non-host platform packages.
+    const { packages } = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+    let missing;
+    for (const { name, integrity } of [root, ...platforms]) {
+      const locked = packages[`node_modules/${name}`];
+      if (!locked && name !== root.name) {
+        missing ??= name;
+      } else if (locked?.version !== version || locked.integrity !== integrity) {
+        throw new Error(`npm install resolved an unexpected artifact for ${name}@${version}`);
+      }
+    }
+    if (missing) throw new TransientLookupError(`npm install to resolve ${missing}@${version}`);
+
+    const installed = join(dir, 'node_modules', root.name);
     const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
     if (manifest.version !== version) throw new Error(`Installed unexpected root version ${manifest.version}`);
     const cliVersion = execFileSync(process.execPath, [join(installed, 'cli.cjs'), '--version'], { encoding: 'utf8' }).trim();
     if (cliVersion !== `locksmith ${version}`) throw new Error(`Installed unexpected CLI version ${cliVersion}`);
     const require = createRequire(join(dir, 'package.json'));
-    await require(pkg.name).validate("lockfileVersion: '9.0'\nimporters: {'.': {}}\n");
+    await require(root.name).validate("lockfileVersion: '9.0'\nimporters: {'.': {}}\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -137,7 +176,7 @@ async function main() {
   await publishArtifacts({ platforms: dependencies.map(([name]) => artifact(name)), root: artifact(name), version }, {
     inspect: pkg => published(pkg, version),
     publish: pkg => execFileSync('npm', ['publish', pkg.path, ...distTag, '--access', 'public', `--registry=${registry}`], { stdio: 'inherit' }),
-    verifyInstall: pkg => verifyRegistryInstall(pkg, version),
+    verifyInstall: verifyRegistryInstall,
   });
 }
 

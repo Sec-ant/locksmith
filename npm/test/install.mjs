@@ -1,4 +1,5 @@
 // Install by name against a temporary registry serving exactly the packed release files.
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -7,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { verifyRegistryInstall } from '../scripts/publish.mjs';
+import { publishArtifacts, verifyRegistryInstall } from '../scripts/publish.mjs';
 
 const [manager = 'npm'] = process.argv.slice(2);
 process.chdir(fileURLToPath(new URL('../../', import.meta.url)));
@@ -22,6 +23,7 @@ for (const part of ['root', 'native']) {
   packages.set(pkg.name, { pkg, file, tar, integrity: 'sha512-' + createHash('sha512').update(tar).digest('base64') });
 }
 const root = packages.get('es-locksmith').pkg;
+let stale;
 const server = createServer((request, response) => {
   const name = request.url.slice(1).split('/')[0];
   const entry = packages.get(name);
@@ -30,8 +32,12 @@ const server = createServer((request, response) => {
   } else if (request.url.endsWith('/' + entry.file)) {
     response.end(entry.tar);
   } else {
-    const dist = { integrity: entry.integrity, tarball: `${registry}/${name}/-/${entry.file}` };
     response.setHeader('Content-Type', 'application/json');
+    if (name === stale) {
+      response.end(JSON.stringify({ name, 'dist-tags': { latest: '0.0.0' }, versions: { '0.0.0': { name, version: '0.0.0' } } }));
+      return;
+    }
+    const dist = { integrity: entry.integrity, tarball: `${registry}/${name}/-/${entry.file}` };
     response.end(JSON.stringify({ name, 'dist-tags': { latest: root.version }, versions: {
       [root.version]: { ...entry.pkg, dist },
     } }));
@@ -53,7 +59,25 @@ try {
   // Exercise the very same smoke check used after a real publication,
   // against the exact packaged entry point and matching native tarball.
   if (manager === 'npm' && process.platform === 'linux' && process.arch === 'x64') {
-    await verifyRegistryInstall(root, root.version, registry);
+    const [entry, native] = [...packages.values()].map(({ pkg, integrity }) => ({ name: pkg.name, integrity }));
+    const release = { root: entry, platforms: [native], version: root.version };
+    // The version endpoint is ready before the two installation indexes.
+    // Hold each stale response for a whole attempt, including npm's own retries.
+    const indexes = [entry.name, native.name, undefined];
+    await publishArtifacts(release, {
+      inspect: async () => true,
+      publish: () => assert.fail('already uploaded'),
+      verifyInstall: artifacts => {
+        assert.ok(indexes.length, 'unexpected install retry');
+        stale = indexes.shift();
+        return verifyRegistryInstall(artifacts, registry);
+      },
+      interval: 1, timeout: 30_000,
+    });
+    assert.equal(indexes.length, 0);
+    await assert.rejects(verifyRegistryInstall({
+      ...release, platforms: [{ ...native, integrity: entry.integrity }],
+    }, registry), /unexpected artifact/);
   }
   writeFileSync(join(consumer, '.npmrc'), `registry=${registry}/\n`);
   writeFileSync(join(consumer, 'pnpm-workspace.yaml'), `registry: "${registry}/"\nminimumReleaseAge: 0\n`);

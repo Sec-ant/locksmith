@@ -32,8 +32,8 @@ function harness({ visible = [], delayed = 0, stuck = null, ambiguous = null, in
         pending.set(pkg.name, 0);
         if (pkg.name === ambiguous) throw new Error('ambiguous upload response');
       },
-      async verifyInstall(pkg) {
-        assert.equal(pkg, root);
+      async verifyInstall(artifacts) {
+        assert.equal(artifacts, release);
         assert.ok(present.has(root.name));
         if (installError) throw installError;
         verified = true;
@@ -77,9 +77,36 @@ test('a held platform prevents the root upload and a held root prevents success'
   assert.ok(!heldRoot.verified);
 });
 
+test('retries delayed install metadata without repeating any uploads', async () => {
+  const h = harness();
+  const verify = h.operations.verifyInstall;
+  let attempts = 0;
+  h.operations.verifyInstall = async artifacts => {
+    if (++attempts < 3) throw new TransientLookupError('version not yet installable');
+    await verify(artifacts);
+  };
+  await publishArtifacts(release, h.operations);
+  assert.equal(attempts, 3);
+  assert.ok(h.verified);
+  assert.deepEqual(h.uploads, [...platforms.map(p => p.name), root.name]);
+});
+
+test('a persistent installation delay expires without retrying the write', async () => {
+  const error = new TransientLookupError('stale index');
+  const h = harness({ installError: error });
+  h.operations.timeout = 5;
+  h.operations.interval = 3;
+  await assert.rejects(publishArtifacts(release, h.operations), cause =>
+    cause.message.includes('Timed out') && cause.cause === error);
+  assert.equal(h.operations.now(), 5);
+  assert.deepEqual(h.uploads, [...platforms.map(p => p.name), root.name]);
+  assert.ok(!h.verified);
+});
+
 test('a fresh installation is required for release success', async () => {
   const h = harness({ installError: new Error('platform loader failed') });
   await assert.rejects(publishArtifacts(release, h.operations), /platform loader failed/);
+  assert.equal(h.operations.now(), 0);
   assert.deepEqual(h.uploads, [...platforms.map(p => p.name), root.name]);
   assert.ok(!h.verified);
 });
