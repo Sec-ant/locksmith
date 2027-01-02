@@ -752,3 +752,35 @@ fn transitive_peer_unions_count_distinct_children_before_deduplication() {
     let err = Lockfile::parse(&doc.to_string()).unwrap_err();
     assert!(err.to_string().contains("transitive peer unions"), "{err}");
 }
+
+#[test]
+fn old_catalog_shorthand_requires_explicit_local_consumers() {
+    for (runner, separate) in [("12.21.0", true), ("12.29.0", false)] {
+        let old = runner.parse().unwrap();
+        let mut doc = json!({
+            "lockfileVersion":"13.0",
+            "settings":{"catalogs":{"default":{"lib":"^1"}}},
+            "projects":{".":{}, "lib":{}, "app":{"dependencies":{
+                "lib":{"specifier":"catalog:","version":"file:lib"}
+            }}},
+            "packages":{"lib@file:lib":{}}
+        });
+        assert!(Lockfile::parse_for_pnpm(doc.to_string(), Some(&old)).is_err());
+        let app = &mut doc["projects"]["app"];
+        if separate {
+            app["dependenciesMeta"]["lib"]["injected"] = true.into();
+        } else {
+            app["dependencies"]["lib"]["injected"] = true.into();
+        }
+        let legacy = Lockfile::parse_for_pnpm(doc.to_string(), Some(&old)).unwrap();
+        assert_eq!(
+            legacy.project().unwrap()["catalogs"]["default"]["lib"]["version"],
+            "^1"
+        );
+        assert!(
+            Lockfile::parse_for_pnpm(doc.to_string(), Some(&"12.30.1".parse().unwrap())).is_err()
+        );
+        doc["projects"]["other"] = json!({"dependencies":{"lib":"catalog:"}});
+        assert!(Lockfile::parse_for_pnpm(doc.to_string(), Some(&old)).is_err());
+    }
+}

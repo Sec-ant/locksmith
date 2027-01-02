@@ -16,7 +16,20 @@ pub(super) struct Instances {
     pub(super) nodes: Vec<(String, Value)>,
     pub(super) packages: HashMap<String, std::ops::Range<usize>>,
     pub(super) roots: usize,
+    pub(super) variant_lists: HashSet<String>,
     pub(super) patch_policy: crate::model::patch::RangePolicy,
+}
+
+/// A compact pin can still have a target after a variant is lost. Keep the
+/// original request when the reader had to fall back to a different binding.
+#[derive(Debug)]
+pub(crate) struct Unresolved {
+    pub(crate) section: &'static str,
+    pub(crate) id: String,
+    pub(crate) group: &'static str,
+    pub(crate) name: String,
+    pub(crate) selector: Option<Value>,
+    pub(crate) rank: Option<(std::cmp::Reverse<usize>, usize)>,
 }
 
 pub(super) type Targets = Vec<BTreeMap<String, usize>>;
@@ -121,6 +134,14 @@ impl Instances {
         Some((std::cmp::Reverse(same), absent))
     }
 
+    fn matches_selector(&self, j: usize, wanted: &Object) -> bool {
+        wanted.iter().all(|(alias, peer)| {
+            self.nodes[j].1[PEERS]
+                .get(alias)
+                .is_some_and(|actual| names_binding(peer, actual))
+        })
+    }
+
     fn select(
         &self,
         owner: usize,
@@ -139,13 +160,7 @@ impl Instances {
         if let Some(wanted) = with
             && let Some(found) = candidates
                 .clone()
-                .filter(|&j| {
-                    wanted.iter().all(|(alias, peer)| {
-                        self.nodes[j].1[PEERS]
-                            .get(alias)
-                            .is_some_and(|actual| names_binding(peer, actual))
-                    })
-                })
+                .filter(|&j| self.matches_selector(j, wanted))
                 .min_by_key(|&j| entries(&self.nodes[j].1, PEERS).count())
         {
             return Ok(Some(found));
@@ -307,10 +322,69 @@ impl Instances {
         Ok(all)
     }
 
-    pub(super) fn restore(self, root: &mut Object) -> Result<super::Table> {
+    pub(super) fn restore(
+        self,
+        root: &mut Object,
+        unresolved: Option<(&mut Vec<Unresolved>, &mut BTreeSet<String>)>,
+    ) -> Result<super::Table> {
         let selection = self.resolve()?;
         let doc = Value::Object(std::mem::take(root));
         let keys = self.keys(&doc, &selection.providers)?;
+        if let Some((gaps, inferred)) = unresolved {
+            for (i, (id, data)) in self.nodes.iter().enumerate() {
+                for group in GROUPS.into_iter().chain((i < self.roots).then_some(PEERS)) {
+                    let targets = if group == PEERS {
+                        &selection.providers
+                    } else {
+                        &selection.children
+                    };
+                    for (name, dep) in entries(data, group) {
+                        let mut rank = None;
+                        if let Some(&j) = targets[i].get(name) {
+                            if let Some(wanted) = dep.get("with").and_then(Value::as_object) {
+                                if self.matches_selector(j, wanted)
+                                    && entries(&self.nodes[j].1, PEERS).count() == wanted.len()
+                                {
+                                    continue;
+                                }
+                            } else {
+                                // A deleted variant with fewer or more optional
+                                // peers may leave a compatible but worse match.
+                                rank = self.agreement(i, j);
+                                if rank.is_some() && !self.variant_lists.contains(&self.nodes[j].0)
+                                {
+                                    continue;
+                                }
+                            }
+                        } else if version(dep).is_some_and(|v| v.starts_with("link:")) {
+                            continue;
+                        }
+                        gaps.push(Unresolved {
+                            rank,
+                            section: if i < self.roots {
+                                "snapshots"
+                            } else {
+                                "importers"
+                            },
+                            id: keys.get(i).unwrap_or(id).clone(),
+                            group,
+                            name: name.clone(),
+                            selector: dep.get("with").cloned(),
+                        });
+                    }
+                }
+            }
+            if !gaps.is_empty() {
+                for (i, key) in keys.iter().enumerate() {
+                    let data = &self.nodes[i].1;
+                    if data.get("unboundPeerDependencies").is_none()
+                        && children(data).next().is_some()
+                    {
+                        inferred.insert(key.clone());
+                    }
+                }
+            }
+        }
         *root = super::object(doc, "document")?;
         self.materialize(root, selection, keys, super::duplicate_snapshot)
     }
@@ -324,7 +398,14 @@ impl Instances {
     ) -> Result<super::Table> {
         let mut bindings = BTreeMap::new();
         let packages = root.get("packages").unwrap_or(&Value::Null);
-        let unbound = self.unbound(&selection.children, packages)?;
+        let unbound = if self.nodes[..self.roots]
+            .iter()
+            .all(|(_, data)| data.get("unboundPeerDependencies").is_some())
+        {
+            Vec::new()
+        } else {
+            self.unbound(&selection.children, packages)?
+        };
         let mut snapshots = Object::new();
         let mut projects = Object::new();
         for (i, (id, mut record)) in self.nodes.into_iter().enumerate() {

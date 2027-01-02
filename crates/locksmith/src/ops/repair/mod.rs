@@ -363,6 +363,9 @@ impl RepairInput {
         let mut changed_links = Vec::new();
         let mut changed_directory_edges = false;
         let mut restored_peers = graph::PeerSelections::new();
+        // Reconstructing an existing compact pin is not a provider edit.
+        let edited_importers = matches!(result, Cow::Owned(_));
+        let rekey = evidence.qualify_compact_references(&mut result, &mut restored_peers)?;
         loop {
             let scope = match lock
                 .raw_graph_for(&result, DocumentKind::Project)
@@ -427,7 +430,7 @@ impl RepairInput {
                 changed_directory_edges |= directories.changes_edges();
                 directories.apply(result.to_mut());
             } else {
-                if matches!(result, Cow::Borrowed(_)) {
+                if !edited_importers && changed_links.is_empty() {
                     break;
                 }
                 let Some(reconcile) = peer_dependents::plan(&scope, &evidence, &restored_peers)?
@@ -500,11 +503,16 @@ impl RepairInput {
             Some(context.patches),
         )?;
         drop(evidence);
+        let refresh_compact = rekey
+            || (matches!(result, Cow::Owned(_)) && !lock.unresolved_project_edges().is_empty());
         let mut repaired = match result {
             Cow::Borrowed(_) => lock.clone(),
             Cow::Owned(doc) => lock.edit_project(&doc)?,
         };
         repaired.restore_project_peer_selections(restored_peers);
+        if refresh_compact {
+            repaired.restore_compact_project()?;
+        }
         if let Some(env_doc) = env_pruned {
             repaired = repaired.with_environment(Some(std::sync::Arc::new(env_doc)), lock);
         }

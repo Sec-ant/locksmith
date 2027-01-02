@@ -355,6 +355,15 @@ graph. Both paths carry the selected key into the reachable walk. Only that
 walk installs records, checking the package before its snapshots and peer
 bindings.
 
+In v13, deleting a package can shorten the keys of its consumers. Deleting
+one variant can also redirect a short reference to the only variant left.
+Repair retains the original selector while decoding, then reconciles the
+manifest before consulting parents for the remaining reachable references.
+A parent must identify the same release and match the selector or the
+visible providers. Different parents can supply different instances. If
+they disagree about the same reference, repair reports the conflict. It
+rebuilds consumer keys from the restored bindings before writing the lock.
+
 ### Comparison with pnpm
 
 `pnpm install` rewrites the lockfile from the manifests. `repair` preserves every valid pin and only adds or removes the records needed to make the graph consistent. It also preserves the source text, which is why a healthy input comes back unchanged.

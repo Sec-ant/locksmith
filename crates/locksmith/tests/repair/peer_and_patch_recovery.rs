@@ -296,6 +296,318 @@ fn a_shared_rebound_peer_is_installed_once_for_multiple_consumers() {
     );
 }
 
+const LEFT: (&str, &str) = ("left", "1.0.0");
+const RIGHT: (&str, &str) = ("right", "2.0.0");
+const PLUGIN: &str = "plugin@1.0.0";
+
+// The importer names the plugin with an explicit selector. Its bridge
+// selects the same plugin implicitly through the sibling host.
+fn v13_branches(apps: &[(&str, &str)]) -> Value {
+    let mut doc = json!({
+        "lockfileVersion":"13.0","projects":{".":{}},
+        "packages":{PLUGIN:{"integrity":"sha512-plugin",
+            "peerDependencies":{"host":"*"},"snapshots":[]}}
+    });
+    for &(id, host) in apps {
+        let bridge = format!("bridge-{id}");
+        doc["packages"][format!("{bridge}@1.0.0")] = json!({
+            "integrity":"sha512-bridge","dependencies":{"host":host,"plugin":"1.0.0"}
+        });
+        doc["projects"][id] = json!({"dependencies":{
+            bridge:"1.0.0","plugin":{"specifier":"1.0.0","with":{"host":host}}
+        }});
+        doc["packages"][format!("host@{host}")] = json!({"integrity":"sha512-host"});
+        doc["packages"][PLUGIN]["snapshots"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"peerDependencies":{"host":{"version":host}}}));
+    }
+    doc
+}
+
+fn without_plugin_variant(mut doc: Value, removed: Option<usize>) -> Value {
+    let packages = doc["packages"].as_object_mut().unwrap();
+    if let Some(index) = removed {
+        packages[PLUGIN]["snapshots"]
+            .as_array_mut()
+            .unwrap()
+            .remove(index);
+    } else {
+        packages.remove(PLUGIN).unwrap();
+    }
+    doc
+}
+
+fn parse_branch(doc: &Value) -> Lockfile {
+    Lockfile::parse(&doc.to_string()).unwrap()
+}
+
+fn repair_v13_branches(doc: &Value, parents: &[&Lockfile]) -> Result<Lockfile, LockfileError> {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let mut manifests = BTreeMap::from([(".".into(), json!({}))]);
+    for id in ["left", "right"] {
+        manifests.insert(
+            id.into(),
+            json!({"dependencies":{format!("bridge-{id}"):"1.0.0","plugin":"1.0.0"}}),
+        );
+    }
+    repair(
+        &doc.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &parents.iter().map(|&p| (p, &config)).collect::<Vec<_>>(),
+            registry: None,
+            no_orphans: false,
+        },
+    )
+}
+
+#[test]
+fn v13_compact_peer_instances_are_recovered_from_separate_branches() {
+    let full = v13_branches(&[LEFT, RIGHT]);
+    let expected = parse_branch(&full);
+    let a = parse_branch(&v13_branches(&[LEFT]));
+    let b = parse_branch(&v13_branches(&[RIGHT]));
+    let stale = parse_branch(&v13_branches(&[("left", "2.0.0")]));
+    // A surviving reference without its target cannot contradict a witness.
+    let partial = parse_branch(&without_plugin_variant(v13_branches(&[LEFT]), None));
+    for removed in [None, Some(0), Some(1)] {
+        let doc = without_plugin_variant(full.clone(), removed);
+        for parents in [
+            &[&a, &b][..],
+            &[&b, &a],
+            &[&stale, &b, &a],
+            &[&partial, &a, &b],
+        ] {
+            let lock = repair_v13_branches(&doc, parents).unwrap();
+            lock.validate(Default::default()).unwrap();
+            assert!(
+                lock.documents_equal(&expected),
+                "{removed:?}: {:?}",
+                lock.project()
+            );
+            let text = lock.to_yaml(Default::default()).unwrap();
+            assert!(
+                Lockfile::parse(&text).unwrap().documents_equal(&expected),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn v13_compact_matches_a_named_host_to_its_relative_reference() {
+    let mut full = v13_branches(&[LEFT, RIGHT]);
+    let witness = parse_branch(&full);
+    full["projects"]["left"]["dependencies"]["plugin"]["with"]["host"] = json!("host@1.0.0");
+    full["packages"]["bridge-left@1.0.0"]["dependencies"]["host"] = json!("host@1.0.0");
+    let unchanged = repair_v13_branches(&full, &[]).unwrap();
+    assert!(unchanged.documents_equal(&parse_branch(&full)));
+    let damaged = without_plugin_variant(full, None);
+    let lock = repair_v13_branches(&damaged, &[&witness]).unwrap();
+    let graph = lock.project().unwrap();
+    let instance = "1.0.0(host@1.0.0)";
+    assert_eq!(
+        graph["importers"]["left"]["dependencies"]["plugin"]["version"],
+        instance
+    );
+    assert_eq!(
+        graph["snapshots"]["bridge-left@1.0.0"]["dependencies"]["plugin"],
+        instance
+    );
+}
+
+#[test]
+fn v13_compact_ignores_a_selector_removed_from_the_final_manifest() {
+    let mut doc = v13_branches(&[LEFT, RIGHT]);
+    let expected = parse_branch(&doc);
+    doc["projects"]["left"]["dependencies"]["retired"] = json!({
+        "specifier":"npm:plugin@1.0.0","version":"plugin@1.0.0","with":{"host":"3.0.0"}
+    });
+    let lock = repair_v13_branches(&doc, &[]).unwrap();
+    assert!(lock.documents_equal(&expected));
+}
+
+#[test]
+fn a_healthy_ancestor_selection_outweighs_an_alternative_parent_scope() {
+    let manifests = BTreeMap::from([
+        (
+            ".".into(),
+            json!({"dependencies":{"consumer":"1.0.0","plugin":"1.0.0"}}),
+        ),
+        (
+            "other".into(),
+            json!({"dependencies":{"host":"1.0.0","plugin":"1.0.0"}}),
+        ),
+    ]);
+    let mut doc = json!({
+        "lockfileVersion":"13.0", "projects":manifests,
+        "packages":{
+            "consumer@1.0.0":{"integrity":"sha512-consumer","dependencies":{"host":"1.0.0"},
+                "peerDependencies":{"plugin":{"specifier":"*","version":"1.0.0"}}},
+            "host@1.0.0":{"integrity":"sha512-host"},
+            "plugin@1.0.0":{"integrity":"sha512-plugin",
+                "peerDependencies":{"host":{"specifier":"*","optional":true}},
+                "snapshots":[{},{"peerDependencies":{"host":{"version":"1.0.0"}}}]}
+        }
+    });
+    let original = doc.to_string();
+    let current = parse_branch(&doc);
+    doc["projects"]["."]["dependencies"]["plugin"] =
+        json!({"specifier":"1.0.0","with":{"host":"1.0.0"}});
+    let other = parse_branch(&doc);
+    assert_ne!(
+        current.project().unwrap()["snapshots"],
+        other.project().unwrap()["snapshots"]
+    );
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let lock = repair(
+        &original,
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[(&other, &config)],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert!(lock.documents_equal(&current));
+    assert_eq!(lock.to_yaml(Default::default()).unwrap(), original);
+}
+
+#[test]
+fn compact_selectors_follow_the_retained_pin_across_manifest_edits() {
+    let full = v13_branches(&[LEFT, RIGHT]);
+    let witness = parse_branch(&full);
+    let damaged = without_plugin_variant(full, Some(0)).to_string();
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    for group in ["dependencies", "devDependencies"] {
+        let mut manifests = BTreeMap::from([
+            (".".to_string(), json!({})),
+            (
+                "left".into(),
+                json!({"dependencies":{"bridge-left":"1.0.0"}}),
+            ),
+            (
+                "right".into(),
+                json!({"dependencies":{"bridge-right":"1.0.0","plugin":"1.0.0"}}),
+            ),
+        ]);
+        manifests.get_mut("left").unwrap()[group]["plugin"] = json!("^1");
+        let lock = repair(
+            &damaged,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[(&witness, &config)],
+                registry: None,
+                no_orphans: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            lock.project().unwrap()["importers"]["left"][group]["plugin"],
+            json!({"specifier":"^1","version":"1.0.0(host@1.0.0)"})
+        );
+    }
+}
+
+#[test]
+fn v13_compact_peer_conflicts_require_two_witnesses_for_the_same_live_edge() {
+    let mut full = v13_branches(&[LEFT, RIGHT]);
+    let mut alternative = v13_branches(&[("left", "2.0.0")]);
+    // With no selector or sibling host the left project's two possible
+    // bindings are indistinguishable. The bridge still has its sibling.
+    let mut damaged = without_plugin_variant(full.clone(), None);
+    damaged["projects"]["left"]["dependencies"]["plugin"] = json!("1.0.0");
+    let a = parse_branch(&full);
+    let b = parse_branch(&alternative);
+    for sources in [[&a, &b], [&b, &a]] {
+        let error = repair_v13_branches(&damaged, &sources).unwrap_err();
+        assert!(
+            matches!(error, LockfileError::ResolutionRequired { path, request: None, .. }
+            if path == ["importers", "left", "dependencies", "plugin"])
+        );
+    }
+
+    // Without a sibling to distinguish the two plugin instances, a bridge
+    // from a different artifact must not contradict the installed bridge.
+    let mut missing = without_plugin_variant(full.clone(), None);
+    let bridge = "bridge-left@1.0.0";
+    missing["packages"][bridge]["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host");
+    let mut foreign = alternative.clone();
+    foreign["packages"][bridge]["integrity"] = json!("sha512-foreign");
+    let lock = repair_v13_branches(&missing, &[&parse_branch(&foreign), &a]).unwrap();
+    assert_eq!(
+        lock.project().unwrap()["snapshots"][bridge]["dependencies"]["plugin"],
+        "1.0.0(host@1.0.0)"
+    );
+
+    // Moving the ambiguous edge to an unreachable owner removes its vote.
+    damaged["projects"]["left"] = full["projects"]["left"].clone();
+    for doc in [&mut full, &mut alternative, &mut damaged] {
+        doc["packages"]["orphan@1.0.0"] =
+            json!({"integrity":"sha512-orphan","dependencies":{"plugin":"1.0.0"}});
+    }
+    for (doc, host) in [(&mut full, "1.0.0"), (&mut alternative, "2.0.0")] {
+        doc["packages"]["orphan@1.0.0"]["dependencies"]["plugin"] =
+            json!({"version":"1.0.0", "with":{"host":host}});
+    }
+    let restored = repair_v13_branches(
+        &damaged,
+        &[&parse_branch(&full), &parse_branch(&alternative)],
+    )
+    .unwrap();
+    assert_eq!(
+        restored.project().unwrap()["snapshots"]["orphan@1.0.0"]["dependencies"]["plugin"],
+        "1.0.0"
+    );
+}
+
+#[test]
+fn v13_compact_does_not_accept_the_last_variant_without_matching_evidence() {
+    let damaged = without_plugin_variant(v13_branches(&[LEFT, RIGHT]), Some(0));
+    let mut artifact = v13_branches(&[LEFT]);
+    artifact["packages"][PLUGIN]["integrity"] = json!("sha512-other");
+    let mut release = v13_branches(&[LEFT]);
+    let packages = release["packages"].as_object_mut().unwrap();
+    let plugin = packages.remove(PLUGIN).unwrap();
+    packages.insert("plugin@2.0.0".into(), plugin);
+    release["projects"]["left"]["dependencies"]["plugin"] = json!("2.0.0");
+    release["packages"]["bridge-left@1.0.0"]["dependencies"]["plugin"] = json!("2.0.0");
+    let mut unbound = v13_branches(&[LEFT]);
+    unbound["packages"][PLUGIN] = json!({"integrity":"sha512-plugin"});
+    unbound["projects"]["left"]["dependencies"]["plugin"] = json!("1.0.0");
+    for other in [artifact, release, unbound, v13_branches(&[RIGHT])] {
+        let result = repair_v13_branches(&damaged, &[&parse_branch(&other)]);
+        assert!(
+            matches!(result, Err(LockfileError::ResolutionRequired { path, .. })
+                if path == ["importers", "left", "dependencies", "plugin"]),
+            "{other}"
+        );
+    }
+}
+
 #[test]
 fn v13_repair_rebinds_a_peer_of_a_peer() {
     let current = json!({

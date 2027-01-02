@@ -1,4 +1,5 @@
 //! Obtain individual missing records from compatible parents or a resolved graph.
+mod compact;
 use super::ParentSlots;
 use crate::{
     DocumentKind, Lockfile, LockfileError, MergeContext, MergeTarget, Value, WorkspaceConfig,
@@ -323,11 +324,7 @@ impl<'a> Evidence<'a> {
             if section == "snapshots" && !same_artifact(doc, parent, package) {
                 continue;
             }
-            if config.resolution != self.context.configuration.resolution
-                || config.override_tie_break != self.context.configuration.override_tie_break
-                || !manifest::same_overrides(doc, parent)
-                || !patch::records_match(doc, schema::rule_map(parent, "patchedDependencies"))
-            {
+            if !compatible(doc, parent, self.context.configuration, config) {
                 fallback = ParentRecord::Incompatible;
                 continue;
             }
@@ -373,6 +370,18 @@ impl<'a> Evidence<'a> {
             .iter()
             .any(|(source, keys)| keys.contains(package) && same_artifact(doc, source, package))
     }
+}
+
+fn compatible(
+    doc: &Value,
+    parent: &Value,
+    target: &WorkspaceConfig,
+    source: &WorkspaceConfig,
+) -> bool {
+    source.resolution == target.resolution
+        && source.override_tie_break == target.override_tie_break
+        && manifest::same_overrides(doc, parent)
+        && patch::records_match(doc, schema::rule_map(parent, "patchedDependencies"))
 }
 
 fn same_artifact(doc: &Value, parent: &Value, package: &str) -> bool {

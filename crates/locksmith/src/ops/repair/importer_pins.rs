@@ -83,6 +83,20 @@ pub(super) fn repair<'a>(
             let catalog = declaration.catalog();
             let range = declaration.effective();
             let prior = graph::prior_importer_pin(old, group, name);
+            let mut recovered;
+            let prior = if let Some(dep) = prior
+                && schema::is_v13(doc)
+                && spec.starts_with("workspace:")
+                && dep["version"].as_str() == Some(spec.as_ref())
+            {
+                recovered = dep.clone();
+                recovered["version"] = evidence
+                    .injected_reference(doc, &declaration, group)?
+                    .into();
+                Some(&recovered)
+            } else {
+                prior
+            };
             let pin = prior.and_then(|dep| dep["version"].as_str());
             let mut file_check = Ok(());
             let file = if let Some(v) = pin

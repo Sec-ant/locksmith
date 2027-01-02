@@ -43,7 +43,11 @@ fn offline(dir: &Path, args: &[&str]) {
 }
 
 fn read_lock(dir: &Path) -> Lockfile {
-    Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap()
+    Lockfile::parse_for_pnpm(
+        fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap(),
+        Some(pnpm_version()),
+    )
+    .unwrap()
 }
 
 fn frozen(dir: &Path, lock: &Lockfile) -> Lockfile {
@@ -57,7 +61,7 @@ fn frozen(dir: &Path, lock: &Lockfile) -> Lockfile {
     fs::write(&path, &text).unwrap();
     offline(dir, &["install", "--frozen-lockfile"]);
     assert_eq!(fs::read_to_string(path).unwrap(), text);
-    Lockfile::parse(&text).unwrap()
+    Lockfile::parse_for_pnpm(text, Some(pnpm_version())).unwrap()
 }
 
 fn check_frozen(directory: &Path, store: &Path) -> Output {

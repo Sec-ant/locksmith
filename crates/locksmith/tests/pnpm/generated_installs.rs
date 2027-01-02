@@ -379,22 +379,36 @@ pub(super) fn native_install(dir: &Path, store: &Path, registry: &str, frozen: b
     Lockfile::parse(&fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap()).unwrap()
 }
 
-fn prepare(dir: &Path, case: PeerEdit, host: u8, pin_leaf: bool, registry: &str) {
+fn peer_settings(case: PeerEdit, host: u8, registry: &str) -> Value {
     let mut config = case.configuration(host);
     config["packages"] = json!(["apps/*"]);
     config["registry"] = registry.into();
     config["minimumReleaseAge"] = 0.into();
+    config
+}
+
+// pnpm 12.19 introduced v13 alongside v9. Newer major versions default to v13.
+pub(super) fn compact_settings(mut settings: Value) -> Option<Value> {
+    let version = super::pnpm_version();
+    if version.major() != 12 || version.minor() < 19 {
+        return None;
+    }
+    settings["lockfile"] = json!({"format":"v13"});
+    Some(settings)
+}
+
+fn prepare(dir: &Path, case: PeerEdit, config: &Value, pin_leaf: bool) {
     let mut manifests = case.manifests();
-    for (name, manifest) in &mut manifests {
-        if name == "." {
-            // pnpm 9 reads overrides from the root manifest.
-            manifest["pnpm"]["overrides"] = config["overrides"].clone();
-        }
-        if pin_leaf {
+    if super::pnpm_version().major() == 9 {
+        // pnpm 9 reads overrides from the root manifest.
+        manifests.get_mut(".").unwrap()["pnpm"]["overrides"] = config["overrides"].clone();
+    }
+    if pin_leaf {
+        for manifest in manifests.values_mut() {
             manifest["dependencies"]["leaf"] = "1.0.0".into();
         }
     }
-    write_workspace(dir, &manifests, &config);
+    write_workspace(dir, &manifests, config);
 }
 
 pub(super) fn write_workspace(dir: &Path, manifests: &BTreeMap<String, Value>, config: &Value) {
@@ -435,12 +449,14 @@ fn compare(case: PeerEdit) {
         let baseline = tmp.path().join("base");
         let installed = tmp.path().join("candidate");
         let store = tmp.path().join("store");
-        prepare(&baseline, case, case.before, true, registry);
+        let initial = peer_settings(case, case.before, registry);
+        let settings = peer_settings(case, case.after, registry);
+        prepare(&baseline, case, &initial, true);
         native_install(&baseline, &store, registry, false);
-        prepare(&baseline, case, case.before, false, registry);
+        prepare(&baseline, case, &initial, false);
         let base = native_install(&baseline, &store, registry, false);
         case.assert_bindings(base.project().unwrap(), case.before, "1.0.0");
-        prepare(&installed, case, case.after, false, registry);
+        prepare(&installed, case, &settings, false);
         let candidate = native_install(&installed, &store, registry, false);
         case.assert_bindings(candidate.project().unwrap(), case.after, "1.2.0");
 
@@ -470,13 +486,10 @@ fn compare(case: PeerEdit) {
         case.assert_peer_instances(candidate.project().unwrap(), out.project().unwrap());
         let recovered = recover_native(&candidate, &manifests, &after);
         // A separate workspace starts without candidate node_modules links.
-        for (dir, result, leaf) in [
-            ("frozen", &out, "1.0.0"),
-            ("recovered", &recovered, "1.2.0"),
-        ] {
+        let verify = |dir: &str, result: &Lockfile, leaf: &str, config: &Value| {
             let lock = result.to_yaml(FormatOptions::default()).unwrap();
             let frozen = tmp.path().join(dir);
-            prepare(&frozen, case, case.after, false, registry);
+            prepare(&frozen, case, config, false);
             fs::write(frozen.join("pnpm-lock.yaml"), &lock).unwrap();
             native_install(&frozen, &store, registry, true);
             // Ask Node which providers the installed consumer actually resolves.
@@ -514,6 +527,17 @@ fn compare(case: PeerEdit) {
                 fs::read_to_string(frozen.join("pnpm-lock.yaml")).unwrap(),
                 lock
             );
+        };
+        verify("frozen", &out, "1.0.0", &settings);
+        verify("recovered", &recovered, "1.2.0", &settings);
+        if let Some(compact) = compact_settings(settings) {
+            let dir = tmp.path().join("compact");
+            prepare(&dir, case, &compact, false);
+            let native = native_install(&dir, &store, registry, false);
+            assert_eq!(native.project().unwrap()["lockfileVersion"], "13.0");
+            case.assert_bindings(native.project().unwrap(), case.after, "1.2.0");
+            let recovered = recover_native(&native, &manifests, &cfg(&compact));
+            verify("v13", &recovered, "1.2.0", &compact);
         }
     });
 }
@@ -528,6 +552,21 @@ proptest! {
     ) {
         compare(PeerEdit {workspaces, before, after: (before + delta) % 3, optional, direct, catalog});
     }
+}
+
+fn recover_injected_workspaces(
+    settings: Value,
+    manifests: &BTreeMap<String, Value>,
+    path: &[&str],
+) -> impl Iterator<Item = Lockfile> {
+    let compact = compact_settings(settings.clone());
+    std::iter::once(settings).chain(compact).map(move |raw| {
+        let lock = recover_injected_workspace(&raw, manifests, path);
+        let compact = raw["lockfile"]["format"] == "v13" || super::pnpm_version().major() >= 13;
+        let expected = if compact { "13.0" } else { "9.0" };
+        assert_eq!(lock.project().unwrap()["lockfileVersion"], expected);
+        lock
+    })
 }
 
 fn recover_injected_workspace(
@@ -621,13 +660,14 @@ fn injected_workspace_record_recovery() {
                         "dependenciesMeta":{name:{"injected":true}}}),
                 ),
             ]);
-            let native = recover_injected_workspace(&raw, &manifests, &[name]);
-            assert!(
-                native.project().unwrap()["snapshots"]
-                    .get("lib@file:lib")
-                    .is_some(),
-                "{name}@{spec}, catalog={catalog}"
-            );
+            for native in recover_injected_workspaces(raw, &manifests, &[name]) {
+                assert!(
+                    native.project().unwrap()["snapshots"]
+                        .get("lib@file:lib")
+                        .is_some(),
+                    "{name}@{spec}, catalog={catalog}"
+                );
+            }
         }
     }
 }
@@ -654,14 +694,15 @@ fn injected_workspace_record_recovery_with_a_transitive_alias() {
                 "dependenciesMeta":{"bridge":{"injected":true}}}),
         ),
     ]);
-    let native = recover_injected_workspace(&raw, &manifests, &["bridge", "choice"]);
-    let doc = native.project().unwrap();
-    assert_eq!(
-        doc["importers"]["bridge"]["dependencies"]["choice"]["version"],
-        "lib@file:lib"
-    );
-    assert_eq!(
-        doc["snapshots"]["bridge@file:bridge"]["dependencies"]["choice"],
-        "lib@file:lib"
-    );
+    for native in recover_injected_workspaces(raw, &manifests, &["bridge", "choice"]) {
+        let doc = native.project().unwrap();
+        assert_eq!(
+            doc["importers"]["bridge"]["dependencies"]["choice"]["version"],
+            "lib@file:lib"
+        );
+        assert_eq!(
+            doc["snapshots"]["bridge@file:bridge"]["dependencies"]["choice"],
+            "lib@file:lib"
+        );
+    }
 }

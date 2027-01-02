@@ -1,13 +1,14 @@
-//! Compare a v13 merge with a fresh resolution, then install the merged
-//! bytes in a new workspace so a stale node_modules cannot mask bad pins.
+//! Compare v13 merge and repair with a fresh resolution. Install each result
+//! in a new workspace so a stale node_modules cannot mask bad pins.
 use super::{
-    frozen,
-    generated_installs::{native_install, with_registry},
+    cfg, frozen,
+    generated_installs::{native_install, with_registry, write_workspace},
     offline, pnpm_version, read_lock,
+    record_recovery::assert_recovery_from,
 };
-use locksmith::{FormatOptions, Lockfile, ValidateOptions, merge};
+use locksmith::{FormatOptions, Lockfile, RepairContext, ValidateOptions, merge};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[test]
 #[ignore = "requires PNPM_BIN and tar"]
@@ -27,76 +28,106 @@ fn merge_v13_and_install_two_distinct_peer_providers() {
         ],
         root,
         |registry| {
-            let workspace = |dir: &str, projects: &[&str]| {
-                let path = root.join(dir);
-                fs::create_dir_all(&path).unwrap();
-                let mut settings =
-                    json!({"registry":registry,"minimumReleaseAge":0,"packages":["apps/*"]});
-                if version.major() == 12 {
-                    settings["lockfile"] = json!({"format":"v13"});
-                }
-                fs::write(
-                    path.join("pnpm-workspace.yaml"),
-                    serde_saphyr::to_string(&settings).unwrap(),
-                )
-                .unwrap();
-                fs::write(
-                    path.join("package.json"),
-                    r#"{"name":"root","private":true}"#,
-                )
-                .unwrap();
-                for app in projects {
-                    let manifest = json!({"name":format!("app-{app}"),"private":true,"dependencies":{"host":format!("{app}.0.0"),"plugin":"1.0.0"}});
-                    let app = path.join("apps").join(app);
-                    fs::create_dir_all(&app).unwrap();
-                    fs::write(app.join("package.json"), manifest.to_string()).unwrap();
-                }
-                path
-            };
-            let base = native_install(&workspace("base", &[]), &store, registry, false);
-            let left = native_install(&workspace("left", &["1"]), &store, registry, false);
-            let right = native_install(&workspace("right", &["2"]), &store, registry, false);
-            let expected = workspace("expected", &["1", "2"]);
-            let expected_graph = native_install(&expected, &store, registry, false);
-            let result = merge(&base, &left, &right, None).unwrap();
-            assert_eq!(result.project().unwrap()["lockfileVersion"], "13.0");
-            let text = result
-                .to_yaml(FormatOptions {
-                    canonical: true,
-                    ..Default::default()
-                })
-                .unwrap();
-            assert_eq!(result.project(), expected_graph.project());
-            // 12.19 inlined small peer maps. Newer versions expand them.
-            if (version.major(), version.minor()) >= (12, 20) {
-                assert_eq!(
-                    text,
-                    fs::read_to_string(expected.join("pnpm-lock.yaml")).unwrap()
-                );
+            let mut settings =
+                json!({"registry":registry,"minimumReleaseAge":0,"packages":["apps/*"]});
+            if version.major() == 12 {
+                settings["lockfile"] = json!({"format":"v13"});
             }
-            let fresh = workspace("fresh", &["1", "2"]);
-            let lockfile = fresh.join("pnpm-lock.yaml");
-            fs::write(&lockfile, &text).unwrap();
-            let installed = native_install(&fresh, &store, registry, true);
-            installed
-                .validate(ValidateOptions {
-                    canonical: true,
-                    no_orphans: true,
-                    ..Default::default()
-                })
-                .unwrap();
-            assert_eq!(text, fs::read_to_string(&lockfile).unwrap());
-            for app in ["1", "2"] {
-                let plugin = fresh
-                    .join("apps")
-                    .join(app)
-                    .join("node_modules/plugin")
-                    .canonicalize()
+            let projects = |apps: &[&str]| {
+                let mut manifests =
+                    BTreeMap::from([(".".into(), json!({"name":"root","private":true}))]);
+                for app in apps {
+                    manifests.insert(
+                        format!("apps/{app}"),
+                        json!({
+                            "name":format!("app-{app}"),"private":true,
+                            "dependencies":{"host":format!("{app}.0.0"),"plugin":"1.0.0"}
+                        }),
+                    );
+                }
+                manifests
+            };
+            let install = |dir: &str, manifests: &BTreeMap<String, Value>| {
+                let path = root.join(dir);
+                write_workspace(&path, manifests, &settings);
+                native_install(&path, &store, registry, false)
+            };
+            let base = install("base", &projects(&[]));
+            let left = install("left", &projects(&["1"]));
+            let right = install("right", &projects(&["2"]));
+            let manifests = projects(&["1", "2"]);
+            let expected = install("expected", &manifests);
+            assert_eq!(expected.project().unwrap()["lockfileVersion"], "13.0");
+            // Each branch witnesses a different instance of the same plugin.
+            // Neither contains the other app or its provider.
+            let config = cfg(&settings);
+            // All ordered pairs and triples containing both branches,
+            // including a duplicate witness or a base in any position.
+            let mut orders = vec![vec![&left, &right], vec![&right, &left]];
+            for a in 0..3 {
+                for b in 0..3 {
+                    for c in 0..3 {
+                        let order = [a, b, c];
+                        if order.contains(&1) && order.contains(&2) {
+                            orders.push(order.map(|i| [&base, &left, &right][i]).to_vec());
+                        }
+                    }
+                }
+            }
+            let recovered = assert_recovery_from(
+                &expected,
+                &RepairContext {
+                    manifests: &manifests,
+                    configuration: &config,
+                    patches: &BTreeMap::new(),
+                    parents: &[],
+                    registry: None,
+                    no_orphans: false,
+                },
+                &orders,
+            );
+            let merged = merge(&base, &left, &right, None).unwrap();
+            for (dir, result) in [("fresh", merged), ("recovered", recovered)] {
+                assert!(result.documents_equal(&expected), "{dir}");
+                let text = result
+                    .to_yaml(FormatOptions {
+                        canonical: true,
+                        ..Default::default()
+                    })
                     .unwrap();
-                let host = plugin.parent().unwrap().join("host/package.json");
-                let manifest: serde_json::Value =
-                    serde_json::from_str(&fs::read_to_string(host).unwrap()).unwrap();
-                assert_eq!(manifest["version"], format!("{app}.0.0"));
+                // 12.19 inlined small peer maps. Newer versions expand them.
+                if (version.major(), version.minor()) >= (12, 20) {
+                    assert_eq!(
+                        text,
+                        fs::read_to_string(root.join("expected/pnpm-lock.yaml")).unwrap()
+                    );
+                }
+                let fresh = root.join(dir);
+                write_workspace(&fresh, &manifests, &settings);
+                let lockfile = fresh.join("pnpm-lock.yaml");
+                fs::write(&lockfile, &text).unwrap();
+                let installed = native_install(&fresh, &store, registry, true);
+                assert!(installed.documents_equal(&expected), "{dir}");
+                installed
+                    .validate(ValidateOptions {
+                        canonical: true,
+                        no_orphans: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(text, fs::read_to_string(&lockfile).unwrap());
+                for app in ["1", "2"] {
+                    let plugin = fresh
+                        .join("apps")
+                        .join(app)
+                        .join("node_modules/plugin")
+                        .canonicalize()
+                        .unwrap();
+                    let host = plugin.parent().unwrap().join("host/package.json");
+                    let manifest: serde_json::Value =
+                        serde_json::from_str(&fs::read_to_string(host).unwrap()).unwrap();
+                    assert_eq!(manifest["version"], format!("{app}.0.0"));
+                }
             }
         },
     )

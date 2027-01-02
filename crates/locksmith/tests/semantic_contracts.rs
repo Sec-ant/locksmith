@@ -1874,3 +1874,306 @@ fn recovered_directory_checks_parent_agreement_only_for_reachable_records() {
         }
     }
 }
+
+#[test]
+fn repair_requires_agreement_of_all_parents_that_supply_the_missing_record() {
+    use locksmith::{LockfileError, RepairInput};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Parent {
+        Absent,
+        First,
+        AlsoFirst,
+        Second,
+    }
+    use Parent::*;
+
+    let key = "tool@1.0.0";
+    let manifests = BTreeMap::from([(".".into(), json!({"dependencies":{"tool":"1.0.0"}}))]);
+    let parse = |doc: &serde_json::Value| Lockfile::parse(&doc.to_string()).unwrap();
+    for (version, format, roots, edges) in [
+        ("9.0", "v9", "importers", "snapshots"),
+        ("13.0", "v13", "projects", "packages"),
+    ] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":format}}),
+            &"12.31.0".parse().unwrap(),
+        )
+        .unwrap();
+        let context: RepairContext = RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        };
+        let absent = parse(&json!({"lockfileVersion":version, roots:{".":{}}}));
+        let mut doc = json!({
+            "lockfileVersion":version,
+            roots:{".":{"dependencies":{"tool":{"specifier":"1.0.0","version":"1.0.0"}}}},
+            "packages":{
+                key:{"resolution":{"integrity":"sha512-tool"}},
+                "leaf@1.0.0":{"resolution":{"integrity":"sha512-one"}},
+                "leaf@1.1.0":{"resolution":{"integrity":"sha512-two"}}
+            }
+        });
+        if edges == "snapshots" {
+            doc["snapshots"] = json!({"leaf@1.0.0":{},"leaf@1.1.0":{}});
+        }
+        doc[edges][key]["dependencies"]["leaf"] = json!("1.0.0");
+        let first = parse(&doc);
+        let mut branch = doc.clone();
+        branch[roots]["other"] = json!({});
+        let also_first = parse(&branch);
+        // v13 stores both records in one entry. The conflict must still
+        // identify which logical record the parents disagree about.
+        for (section, removed) in [("packages", "packages"), ("snapshots", edges)] {
+            let mut alternative = doc.clone();
+            if section == "packages" {
+                alternative["packages"][key]["resolution"]["integrity"] = json!("sha512-other");
+            } else {
+                alternative[edges][key]["dependencies"]["leaf"] = json!("1.1.0");
+            }
+            let second = parse(&alternative);
+            let mut damaged = doc.clone();
+            damaged[removed]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            let input =
+                RepairInput::parse_for_pnpm(&damaged.to_string(), config.pnpm_version.as_ref())
+                    .unwrap();
+            let source = |p| match p {
+                Absent => &absent,
+                First => &first,
+                AlsoFirst => &also_first,
+                Second => &second,
+            };
+            let check = |order: &[Parent]| {
+                let parents: Vec<_> = order.iter().map(|&p| (source(p), &config)).collect();
+                let result = input.apply(&context.with_parents(&parents));
+                let label = format!("{version} {section} {order:?}");
+                let has_first = order.contains(&First) || order.contains(&AlsoFirst);
+                match (has_first, order.contains(&Second)) {
+                    (true, true) | (false, false) => {
+                        let Err(LockfileError::ResolutionRequired { path, request, .. }) = result
+                        else {
+                            panic!("{label}: {result:?}");
+                        };
+                        // Missing evidence can trigger a lookup. A conflict cannot.
+                        let expected = if has_first { section } else { removed };
+                        assert_eq!(path, [expected, key], "{label}");
+                        assert_eq!(request.is_some(), !has_first, "{label}");
+                    }
+                    _ => {
+                        let expected = if has_first { &first } else { &second };
+                        let repaired = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+                        assert!(repaired.documents_equal(expected), "{label}");
+                    }
+                }
+            };
+            let choices = [Absent, First, AlsoFirst, Second];
+            check(&[]);
+            for a in choices {
+                check(&[a]);
+                for b in choices {
+                    check(&[a, b]);
+                    for c in choices {
+                        check(&[a, b, c]);
+                        for d in choices {
+                            check(&[a, b, c, d]);
+                        }
+                    }
+                }
+            }
+            // Exercise longer histories without fixing the positions of missing,
+            // repeated, or contradictory evidence. The oracle depends only on
+            // the distinct records present, never the first or last parent.
+            proptest::proptest! {
+                proptest::test_runner::Config::with_cases(32),
+                |(mut order in proptest::collection::vec(proptest::sample::select(choices.to_vec()), 5..=32))| {
+                    check(&order);
+                    order.reverse();
+                    check(&order);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v13_recovery_rekeys_the_consumers_of_a_missing_peer_provider() {
+    // Removing adapter shortens the key of consumer too. Both its direct
+    // and forwarded bindings have to survive the second decode.
+    for below in [false, true] {
+        let config = WorkspaceConfig::from_pnpm_version(
+            &json!({"lockfile":{"format":"v13"}}),
+            &"12.31.0".parse().unwrap(),
+        )
+        .unwrap();
+        let manifests = BTreeMap::from([(
+            ".".into(),
+            json!({"dependencies":{
+                "consumer":"1.0.0","adapter":"1.0.0","host":"1.0.0"
+            }}),
+        )]);
+        let mut doc = json!({
+            "lockfileVersion":"13.0",
+            "projects":{".":{"dependencies":{"consumer":"1.0.0","adapter":"1.0.0","host":"1.0.0"}}},
+            "packages":{
+                "consumer@1.0.0":{"integrity":"sha512-consumer","peerDependencies":{
+                    "adapter":{"specifier":"*","version":"1.0.0"}
+                }},
+                "adapter@1.0.0":{"integrity":"sha512-adapter","peerDependencies":{
+                    "host":{"specifier":"*","version":"1.0.0"}
+                }},
+                "host@1.0.0":{"integrity":"sha512-host"}
+            }
+        });
+        if below {
+            doc["packages"]["consumer@1.0.0"]["peerDependencies"]["adapter"] =
+                json!({"version":"1.0.0","below":true});
+            doc["packages"]["consumer@1.0.0"]["dependencies"] = json!({"reader":"1.0.0"});
+            doc["packages"]["reader@1.0.0"] = json!({"integrity":"sha512-reader",
+                "peerDependencies":{"adapter":{"specifier":"*","version":"1.0.0"}}
+            });
+        }
+        // The wire selector is redundant while the consumer exists, but
+        // distinguishes two witnesses if its provider is itself peer-bound.
+        if !below {
+            doc["projects"]["."]["dependencies"]["consumer"] = json!({
+                "specifier":"1.0.0", "with":{"adapter":{"version":"1.0.0","with":{"host":"1.0.0"}}}
+            });
+            doc["packages"]["consumer@1.0.0"]["peerDependencies"]["adapter"]["with"] =
+                json!({"host":"1.0.0"});
+        }
+        let parent = Lockfile::parse(&doc.to_string()).unwrap();
+        assert_record_recovery(
+            &parent,
+            &RepairContext {
+                manifests: &manifests,
+                configuration: &config,
+                patches: &BTreeMap::new(),
+                parents: &[],
+                registry: None,
+                no_orphans: false,
+            },
+        );
+    }
+}
+
+#[test]
+fn v13_a_surviving_optional_peer_must_not_leak_into_another_workspace() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([
+        (".".into(), json!({"dependencies":{"plugin":"1.0.0"}})),
+        (
+            "with-host".into(),
+            json!({"dependencies":{"plugin":"1.0.0","host":"1.0.0"}}),
+        ),
+    ]);
+    let mut doc = json!({
+        "lockfileVersion":"13.0",
+        "projects":manifests,
+        "packages":{
+            "host@1.0.0":{"integrity":"sha512-host"},
+            "plugin@1.0.0":{
+                "integrity":"sha512-plugin",
+                "peerDependencies":{"host":{"specifier":"*","optional":true}},
+                "snapshots":[{},{"peerDependencies":{"host":{"version":"1.0.0"}}}]
+            }
+        }
+    });
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    // An empty selector still prefers a version with fewer bindings.
+    doc["projects"]["."]["dependencies"]["plugin"] = json!({"specifier":"1.0.0","with":{}});
+    doc["packages"]["plugin@1.0.0"]["snapshots"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let restored = repair(
+        &doc.to_string(),
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[(&parent, &config)],
+            registry: None,
+            no_orphans: false,
+        },
+    )
+    .unwrap();
+    assert!(restored.documents_equal(&parent));
+    let graph = parent.project().unwrap();
+    assert_eq!(
+        graph["importers"]["."]["dependencies"]["plugin"]["version"],
+        "1.0.0"
+    );
+    assert_eq!(
+        graph["importers"]["with-host"]["dependencies"]["plugin"]["version"],
+        "1.0.0(host@1.0.0)"
+    );
+    assert_record_recovery(
+        &parent,
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    );
+}
+
+#[test]
+fn v13_repair_recomputes_inherited_peer_names_only_where_implicit() {
+    let config = WorkspaceConfig::from_pnpm_version(
+        &json!({"lockfile":{"format":"v13"}}),
+        &"12.31.0".parse().unwrap(),
+    )
+    .unwrap();
+    let manifests = BTreeMap::from([(
+        ".".into(),
+        json!({"dependencies":{"host":"1.0.0","explicit":"1.0.0"}}),
+    )]);
+    let doc = json!({
+        "lockfileVersion":"13.0",
+        "projects":manifests,
+        "packages":{
+            "host@1.0.0":{"integrity":"sha512-host", "dependencies":{"bridge":"1.0.0","plugin":"1.0.0"}},
+            "plugin@1.0.0":{"integrity":"sha512-plugin","peerDependencies":{"host":{"specifier":"*","version":"1.0.0"}}},
+            "explicit@1.0.0":{"integrity":"sha512-other","unboundPeerDependencies":[],"dependencies":{"bridge":"1.0.0"}},
+            "bridge@1.0.0":{"integrity":"sha512-mid","dependencies":{"leaf":"leaf@1.0.0"}},
+            "leaf@1.0.0":{"integrity":"sha512-leaf","peerDependencies":{"absent":{"specifier":"*","optional":true}}}
+        }
+    });
+    let parent = Lockfile::parse(&doc.to_string()).unwrap();
+    let snapshots = &parent.project().unwrap()["snapshots"];
+    assert_eq!(
+        snapshots["host@1.0.0"]["transitivePeerDependencies"],
+        json!(["absent"])
+    );
+    assert!(
+        snapshots["explicit@1.0.0"]
+            .get("transitivePeerDependencies")
+            .is_none()
+    );
+    assert_record_recovery(
+        &parent,
+        &RepairContext {
+            manifests: &manifests,
+            configuration: &config,
+            patches: &BTreeMap::new(),
+            parents: &[],
+            registry: None,
+            no_orphans: false,
+        },
+    );
+}

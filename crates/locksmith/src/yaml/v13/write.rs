@@ -513,6 +513,7 @@ pub(super) fn rekey(
     bindings: Option<&super::Table>,
     patch_policy: patch::RangePolicy,
     duplicate: fn(&str) -> crate::LockfileError,
+    inferred: Option<&BTreeSet<String>>,
 ) -> Result<Option<super::Table>> {
     let (mut graph, index) = instances(doc, bindings, patch_policy)?;
     graph.add_projects(
@@ -522,7 +523,23 @@ pub(super) fn rekey(
     );
     let wanted = graph.shorten(&index)?;
     let keys = graph.keys(doc, &wanted.providers)?;
-    if index.iter().any(|(&old, &i)| old != keys[i]) {
+    // A missing child can erase inherited unbound peer names even when
+    // its parent keeps the same key. Recompute only implicit declarations
+    // in the repaired closure. Explicit lists and detached records survive.
+    let mut changed = index.iter().any(|(&old, &i)| old != keys[i]);
+    if let Some(inferred) = inferred.filter(|set| !set.is_empty()) {
+        let live = crate::model::graph::reachable(doc);
+        let names = graph.unbound(&wanted.children, &doc["packages"])?;
+        for (&old, &i) in &index {
+            if inferred.contains(old) && live.snapshots.contains(old) {
+                let slot = &mut graph.nodes[i].1["unboundPeerDependencies"];
+                let expected = Value::from(names[i].clone());
+                changed |= *slot != expected;
+                *slot = expected;
+            }
+        }
+    }
+    if changed {
         return graph
             .materialize(
                 doc.as_object_mut().expect("document mapping"),
